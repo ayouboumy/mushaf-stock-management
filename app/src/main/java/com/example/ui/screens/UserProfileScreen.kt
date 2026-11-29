@@ -1,8 +1,13 @@
 package com.example.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,19 +29,27 @@ import androidx.compose.material.icons.filled.Badge
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -45,6 +58,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -101,7 +115,12 @@ fun UserProfileScreen(
     val diagnosticReport by viewModel.diagnosticReport.collectAsStateWithLifecycle()
     val isDiagnosing by viewModel.isDiagnosing.collectAsStateWithLifecycle()
     val activeListenersMap by viewModel.activeListenersMap.collectAsStateWithLifecycle()
+    val activeWarehouseInfo by viewModel.activeWarehouseInfo.collectAsStateWithLifecycle()
+    val isJoiningWarehouse by viewModel.isJoiningWarehouse.collectAsStateWithLifecycle()
     var showLogsExpanded by remember { mutableStateOf(false) }
+    var showJoinWarehouseDialog by remember { mutableStateOf(false) }
+    var joinShareCodeInput by remember { mutableStateOf("") }
+    var mergeLocalOnJoin by remember { mutableStateOf(false) }
 
     var nameStr by remember(currentUser) { mutableStateOf(currentUser.fullName) }
     var roleStr by remember(currentUser) { mutableStateOf(currentUser.role) }
@@ -789,6 +808,252 @@ fun UserProfileScreen(
                     }
                 }
             }
+
+            // Shared Multi-Device Warehouse Linking Card
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = AppSurface),
+                    border = BorderStroke(1.dp, EmeraldPrimary.copy(alpha = 0.35f)),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(imageVector = Icons.Default.Group, contentDescription = null, tint = EmeraldPrimary, modifier = Modifier.size(22.dp))
+                            Text(
+                                text = "ربط الأجهزة المتعددة والمستودع المشترك",
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextPrimary,
+                                fontFamily = TajawalFontFamily
+                            )
+                        }
+
+                        Text(
+                            text = "• نفس حساب Google: تتم المزامنة التلقائية مباشرة بين جميع هواتفك دون الحاجة لأي رمز.\n• حسابات Google مختلفة: انسخ رمز الربط أدناه وأدخله في الهاتف الآخر ليتشارك المسؤولون نفس المخزون والحركات لحظياً.",
+                            fontSize = 11.5.sp,
+                            color = TextSecondary,
+                            fontFamily = TajawalFontFamily,
+                            lineHeight = 17.sp
+                        )
+
+                        activeWarehouseInfo?.let { wh ->
+                            val isOwner = wh.ownerId == currentUser.id
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                color = EmeraldContainer.copy(alpha = 0.45f),
+                                border = BorderStroke(1.dp, EmeraldPrimary.copy(alpha = 0.3f))
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = wh.name,
+                                            fontFamily = TajawalFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp,
+                                            color = EmeraldPrimary
+                                        )
+                                        Text(
+                                            text = "${wh.memberUids.size} أجهزة/حسابات",
+                                            fontFamily = TajawalFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 11.sp,
+                                            color = TextPrimary
+                                        )
+                                    }
+
+                                    Text(
+                                        text = "رمز الربط: ${wh.shareCode}",
+                                        fontFamily = TajawalFontFamily,
+                                        fontSize = 11.5.sp,
+                                        color = TextPrimary
+                                    )
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                clipboard.setPrimaryClip(ClipData.newPlainText("WarehouseShareCode", wh.shareCode))
+                                                viewModel.showMessage("تم نسخ رمز ربط المستودع المشترك.")
+                                            },
+                                            modifier = Modifier.weight(1f).height(40.dp).testTag("btn_copy_warehouse_code"),
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, EmeraldPrimary.copy(alpha = 0.6f))
+                                        ) {
+                                            Icon(Icons.Default.ContentCopy, contentDescription = null, tint = EmeraldPrimary, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("نسخ الرمز", fontFamily = TajawalFontFamily, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = EmeraldPrimary)
+                                        }
+
+                                        OutlinedButton(
+                                            onClick = {
+                                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(
+                                                        Intent.EXTRA_TEXT,
+                                                        "رمز ربط مستودع المصاحف للمزامنة المشتركة:\n${wh.shareCode}"
+                                                    )
+                                                }
+                                                context.startActivity(Intent.createChooser(sendIntent, "مشاركة رمز المستودع"))
+                                            },
+                                            modifier = Modifier.weight(1f).height(40.dp).testTag("btn_share_warehouse_code"),
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, GoldPrimary.copy(alpha = 0.7f))
+                                        ) {
+                                            Icon(Icons.Default.Share, contentDescription = null, tint = GoldPrimary, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("مشاركة", fontFamily = TajawalFontFamily, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = GoldPrimary)
+                                        }
+
+                                        if (isOwner) {
+                                            IconButton(
+                                                onClick = { viewModel.regenerateJoinCode() },
+                                                modifier = Modifier.size(40.dp).testTag("btn_regenerate_join_code")
+                                            ) {
+                                                Icon(Icons.Default.Refresh, contentDescription = "تجديد الرمز", tint = TextSecondary)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    joinShareCodeInput = ""
+                                    mergeLocalOnJoin = false
+                                    showJoinWarehouseDialog = true
+                                },
+                                enabled = !isJoiningWarehouse,
+                                modifier = Modifier.weight(1f).height(46.dp).testTag("btn_open_join_warehouse"),
+                                colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (isJoiningWarehouse) "جاري الربط..." else "الانضمام لمستودع مشترك",
+                                    fontFamily = TajawalFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.5.sp
+                                )
+                            }
+
+                            val isInColleagueWarehouse = activeWarehouseInfo?.let { it.ownerId.isNotBlank() && it.ownerId != currentUser.id } == true
+                            if (isInColleagueWarehouse) {
+                                OutlinedButton(
+                                    onClick = { viewModel.switchToPersonalWarehouse() },
+                                    enabled = !isJoiningWarehouse,
+                                    modifier = Modifier.height(46.dp).testTag("btn_switch_personal_warehouse"),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, AppBorder)
+                                ) {
+                                    Text("مستودعي الشخصي", fontFamily = TajawalFontFamily, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    if (showJoinWarehouseDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!isJoiningWarehouse) showJoinWarehouseDialog = false },
+            title = {
+                Text(
+                    text = "الانضمام لمستودع مشترك",
+                    fontFamily = TajawalFontFamily,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "أدخل رمز الربط المنسوخ من الهاتف الأول (بالشكل: معرف_المستودع:رمز_الانضمام):",
+                        fontFamily = TajawalFontFamily,
+                        fontSize = 12.sp,
+                        color = TextSecondary
+                    )
+                    OutlinedTextField(
+                        value = joinShareCodeInput,
+                        onValueChange = { joinShareCodeInput = it },
+                        label = { Text("رمز ربط المستودع", fontFamily = TajawalFontFamily, fontSize = 12.sp) },
+                        placeholder = { Text("wh_...:MS...", fontSize = 12.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("join_warehouse_code_input"),
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { mergeLocalOnJoin = !mergeLocalOnJoin },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = mergeLocalOnJoin,
+                            onCheckedChange = { mergeLocalOnJoin = it },
+                            colors = CheckboxDefaults.colors(checkedColor = EmeraldPrimary)
+                        )
+                        Text(
+                            text = "دمج السجلات المحلية الموجودة حالياً على هذا الهاتف مع المستودع المشترك",
+                            fontFamily = TajawalFontFamily,
+                            fontSize = 11.5.sp,
+                            color = TextPrimary
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.joinWarehouseByCode(joinShareCodeInput, mergeLocalOnJoin) { ok ->
+                            if (ok) showJoinWarehouseDialog = false
+                        }
+                    },
+                    enabled = joinShareCodeInput.isNotBlank() && !isJoiningWarehouse,
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary),
+                    modifier = Modifier.testTag("confirm_join_warehouse_btn")
+                ) {
+                    Text(
+                        if (isJoiningWarehouse) "جاري الربط..." else "ربط ومزامنة الآن",
+                        fontFamily = TajawalFontFamily,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showJoinWarehouseDialog = false },
+                    enabled = !isJoiningWarehouse
+                ) {
+                    Text("إلغاء", fontFamily = TajawalFontFamily, color = TextSecondary)
+                }
+            }
+        )
     }
 }

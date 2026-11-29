@@ -341,9 +341,90 @@ class StockViewModel(
     val lastSyncTimestamp: StateFlow<Long?> = repository.syncManager.lastSyncTimestamp
     val activeListenersMap: StateFlow<Map<String, Boolean>> = repository.syncManager.activeListenersMap
     val diagnosticReport: StateFlow<com.example.data.sync.FirestoreDiagnosticReport?> = repository.syncManager.diagnosticReport
+    val activeWarehouseInfo: StateFlow<com.example.data.sync.WarehouseInfo?> = repository.activeWarehouseInfo
 
     private val _isDiagnosing = MutableStateFlow(false)
     val isDiagnosing: StateFlow<Boolean> = _isDiagnosing.asStateFlow()
+
+    private val _isJoiningWarehouse = MutableStateFlow(false)
+    val isJoiningWarehouse: StateFlow<Boolean> = _isJoiningWarehouse.asStateFlow()
+
+    fun joinWarehouseByCode(shareCode: String, mergeLocalData: Boolean, onDone: (Boolean) -> Unit = {}) {
+        if (shareCode.isBlank()) {
+            showMessage("يرجى إدخال رمز الربط الخاص بالمستودع المشترك.")
+            onDone(false)
+            return
+        }
+        viewModelScope.launch {
+            _isJoiningWarehouse.value = true
+            _cloudSyncState.value = CloudSyncState.SYNCING
+            val result = repository.joinWarehouseByShareCode(
+                shareCode = shareCode,
+                displayName = _currentUser.value.fullName,
+                mergeLocalData = mergeLocalData
+            )
+            _isJoiningWarehouse.value = false
+            _cloudSyncState.value = CloudSyncState.IDLE_SYNCED
+            result.fold(
+                onSuccess = { info ->
+                    refreshNextVoucherNumber()
+                    generateReport()
+                    showMessage("تم الربط بالمستودع المشترك بنجاح (${info.memberUids.size} أجهزة/حسابات مرتبطة).")
+                    onDone(true)
+                },
+                onFailure = { err ->
+                    showMessage(err.message ?: "تعذر الانضمام للمستودع المشترك. تأكد من صحة الرمز.")
+                    onDone(false)
+                }
+            )
+        }
+    }
+
+    fun switchToPersonalWarehouse(onDone: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            _isJoiningWarehouse.value = true
+            _cloudSyncState.value = CloudSyncState.SYNCING
+            val result = repository.switchToPersonalWarehouse(_currentUser.value.fullName)
+            _isJoiningWarehouse.value = false
+            _cloudSyncState.value = CloudSyncState.IDLE_SYNCED
+            result.fold(
+                onSuccess = {
+                    refreshNextVoucherNumber()
+                    generateReport()
+                    showMessage("تم الرجوع إلى المستودع الشخصي بنجاح.")
+                    onDone(true)
+                },
+                onFailure = { err ->
+                    showMessage("تعذر تبديل المستودع: ${err.message ?: "خطأ غير معروف"}")
+                    onDone(false)
+                }
+            )
+        }
+    }
+
+    fun regenerateJoinCode() {
+        viewModelScope.launch {
+            val result = repository.regenerateWarehouseJoinCode()
+            result.fold(
+                onSuccess = {
+                    showMessage("تم تحديث رمز الانضمام للمستودع بنجاح.")
+                },
+                onFailure = { err ->
+                    showMessage("تعذر تحديث رمز الانضمام: ${err.message ?: "خطأ في الصلاحية"}")
+                }
+            )
+        }
+    }
+
+    fun onAppForegrounded() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                repository.syncManager.ensureCollectionListenersActive()
+                repository.syncManager.fullBidirectionalSync()
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     fun runFullDiagnostics() {
         viewModelScope.launch {

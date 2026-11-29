@@ -31,19 +31,55 @@ service cloud.firestore {
       return ts is timestamp && ts <= request.time;
     }
 
+    function isValidMemberUids(list) {
+      return list is list &&
+             list.size() >= 1 &&
+             list.size() <= 50 &&
+             list[0] is string;
+    }
+
+    function isWarehouseMember(warehouseId) {
+      return isSignedIn() &&
+             exists(/databases/$(database)/documents/warehouses/$(warehouseId)/members/$(request.auth.uid));
+    }
+
     function isValidUserProfile(data) {
       return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
              data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120 &&
              (!('jobTitle' in data) || (data.jobTitle is string && data.jobTitle.size() <= 120)) &&
              (!('email' in data) || (data.email is string && data.email.size() <= 160)) &&
              (!('phone' in data) || (data.phone is string && data.phone.size() <= 40)) &&
+             (!('activeWarehouseId' in data) || isValidId(data.activeWarehouseId)) &&
              isValidServerTimestamp(data.createdAt) &&
              isValidServerTimestamp(data.updatedAt);
     }
 
-    function isValidProduct(data) {
+    function isValidWarehouse(data) {
+      return isValidId(data.warehouseId) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 150 &&
+             data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+             data.joinCode is string && data.joinCode.size() >= 4 && data.joinCode.size() <= 32 &&
+             isValidMemberUids(data.memberUids) &&
+             data.ownerId in data.memberUids &&
+             isValidServerTimestamp(data.createdAt) &&
+             isValidServerTimestamp(data.updatedAt);
+    }
+
+    function isValidWarehouseMember(data) {
+      return isValidId(data.userId) &&
+             isValidId(data.warehouseId) &&
+             data.role is string && data.role in ['OWNER', 'MEMBER'] &&
+             data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120 &&
+             data.joinCode is string && data.joinCode.size() >= 4 && data.joinCode.size() <= 32 &&
+             isValidServerTimestamp(data.createdAt) &&
+             isValidServerTimestamp(data.updatedAt);
+    }
+
+    function isValidProduct(data, requireMemberUids) {
       return data.localId is int && data.localId > 0 &&
              data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             (!requireMemberUids || isValidMemberUids(data.memberUids)) &&
+             (!('memberUids' in data) || isValidMemberUids(data.memberUids)) &&
              data.nameArabic is string && data.nameArabic.size() >= 1 && data.nameArabic.size() <= 200 &&
              (!('nameFrench' in data) || (data.nameFrench is string && data.nameFrench.size() <= 200)) &&
              data.category is string && data.category.size() >= 1 && data.category.size() <= 100 &&
@@ -59,9 +95,11 @@ service cloud.firestore {
              isValidServerTimestamp(data.updatedAt);
     }
 
-    function isValidVariant(data) {
+    function isValidVariant(data, requireMemberUids) {
       return data.localId is int && data.localId > 0 &&
              data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             (!requireMemberUids || isValidMemberUids(data.memberUids)) &&
+             (!('memberUids' in data) || isValidMemberUids(data.memberUids)) &&
              data.productId is int && data.productId > 0 &&
              data.nameArabic is string && data.nameArabic.size() >= 1 && data.nameArabic.size() <= 200 &&
              (!('nameFrench' in data) || (data.nameFrench is string && data.nameFrench.size() <= 200)) &&
@@ -76,9 +114,11 @@ service cloud.firestore {
              isValidServerTimestamp(data.updatedAt);
     }
 
-    function isValidMovement(data) {
+    function isValidMovement(data, requireMemberUids) {
       return data.localId is int && data.localId > 0 &&
              data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             (!requireMemberUids || isValidMemberUids(data.memberUids)) &&
+             (!('memberUids' in data) || isValidMemberUids(data.memberUids)) &&
              data.productId is int && data.productId > 0 &&
              (!('variantId' in data) || (data.variantId is int && data.variantId >= 0)) &&
              data.movementType is string && data.movementType in ['STOCK_IN', 'STOCK_OUT', 'ADJUSTMENT', 'OPENING_BALANCE'] &&
@@ -102,9 +142,11 @@ service cloud.firestore {
              isValidServerTimestamp(data.updatedAt);
     }
 
-    function isValidDestination(data) {
+    function isValidDestination(data, requireMemberUids) {
       return data.localId is int && data.localId > 0 &&
              data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             (!requireMemberUids || isValidMemberUids(data.memberUids)) &&
+             (!('memberUids' in data) || isValidMemberUids(data.memberUids)) &&
              data.name is string && data.name.size() >= 1 && data.name.size() <= 250 &&
              data.type is string && data.type.size() >= 1 && data.type.size() <= 100 &&
              (!('commune' in data) || (data.commune is string && data.commune.size() <= 150)) &&
@@ -124,141 +166,256 @@ service cloud.firestore {
              isValidServerTimestamp(data.createdAt);
     }
 
-    match /users/{userId} {
-      allow list: if isOwner(userId);
-      allow get: if isOwner(userId) && isValidId(userId);
+    // ==================== Shared Warehouse Workspaces (Multi-Device & Multi-Admin Sync) ====================
 
-      allow create: if isOwner(userId) &&
-                       isValidId(userId) &&
-                       incoming().userId == request.auth.uid &&
-                       incoming().keys().hasAll(['userId', 'fullName', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'fullName', 'jobTitle', 'email', 'phone', 'createdAt', 'updatedAt']) &&
-                       isValidUserProfile(incoming());
+    match /warehouses/{warehouseId} {
+      allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+      allow get: if isSignedIn() &&
+                    isValidId(warehouseId) &&
+                    ((resource != null && request.auth.uid in existing().memberUids) || isWarehouseMember(warehouseId));
 
-      allow update: if isOwner(userId) &&
-                       isValidId(userId) &&
-                       isValidUserProfile(incoming()) &&
-                       incoming().userId == existing().userId &&
+      allow create: if isSignedIn() &&
+                       isValidId(warehouseId) &&
+                       incoming().warehouseId == warehouseId &&
+                       incoming().ownerId == request.auth.uid &&
+                       incoming().memberUids == [request.auth.uid] &&
+                       existsAfter(/databases/$(database)/documents/warehouses/$(warehouseId)/members/$(request.auth.uid)) &&
+                       incoming().keys().hasAll([
+                         'warehouseId', 'name', 'ownerId', 'joinCode', 'memberUids', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'warehouseId', 'name', 'ownerId', 'joinCode', 'memberUids', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidWarehouse(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(warehouseId) &&
+                       isValidWarehouse(incoming()) &&
+                       incoming().warehouseId == existing().warehouseId &&
+                       incoming().ownerId == existing().ownerId &&
                        incoming().createdAt == existing().createdAt &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'jobTitle', 'email', 'phone', 'updatedAt']);
+                       (
+                         // Action 1: Owner updates warehouse name or join code
+                         (request.auth.uid == existing().ownerId &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'joinCode', 'updatedAt'])) ||
+                         // Action 2: New member joins atomically with verified member doc
+                         (existsAfter(/databases/$(database)/documents/warehouses/$(warehouseId)/members/$(request.auth.uid)) &&
+                          incoming().name == existing().name &&
+                          incoming().joinCode == existing().joinCode &&
+                          request.auth.uid in incoming().memberUids &&
+                          incoming().memberUids.hasAll(existing().memberUids) &&
+                          incoming().memberUids.size() <= existing().memberUids.size() + 1 &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])) ||
+                         // Action 3: Owner removes a member
+                         (request.auth.uid == existing().ownerId &&
+                          incoming().name == existing().name &&
+                          incoming().joinCode == existing().joinCode &&
+                          existing().ownerId in incoming().memberUids &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+                       );
 
-      allow delete: if isOwner(userId) && isValidId(userId);
+      allow delete: if isSignedIn() &&
+                       isValidId(warehouseId) &&
+                       request.auth.uid == existing().ownerId;
+
+      match /members/{memberUid} {
+        allow list: if isSignedIn() && existing().userId == request.auth.uid;
+        allow get: if isSignedIn() &&
+                      isValidId(warehouseId) &&
+                      isValidId(memberUid) &&
+                      (request.auth.uid == memberUid || isWarehouseMember(warehouseId));
+
+        allow create: if isOwner(memberUid) &&
+                         isValidId(warehouseId) &&
+                         isValidId(memberUid) &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().warehouseId == warehouseId &&
+                         incoming().keys().hasAll([
+                           'userId', 'warehouseId', 'role', 'fullName', 'joinCode', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'warehouseId', 'role', 'fullName', 'joinCode', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidWarehouseMember(incoming()) &&
+                         (
+                           (incoming().role == 'OWNER' &&
+                            getAfter(/databases/$(database)/documents/warehouses/$(warehouseId)).data.ownerId == request.auth.uid &&
+                            incoming().joinCode == getAfter(/databases/$(database)/documents/warehouses/$(warehouseId)).data.joinCode) ||
+                           (incoming().role == 'MEMBER' &&
+                            exists(/databases/$(database)/documents/warehouses/$(warehouseId)) &&
+                            incoming().joinCode == get(/databases/$(database)/documents/warehouses/$(warehouseId)).data.joinCode)
+                         );
+
+        allow update: if isOwner(memberUid) &&
+                         isValidId(warehouseId) &&
+                         isValidId(memberUid) &&
+                         isValidWarehouseMember(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().warehouseId == existing().warehouseId &&
+                         incoming().role == existing().role &&
+                         incoming().joinCode == existing().joinCode &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'updatedAt']);
+
+        allow delete: if isSignedIn() &&
+                         isValidId(warehouseId) &&
+                         isValidId(memberUid) &&
+                         (request.auth.uid == memberUid ||
+                          get(/databases/$(database)/documents/warehouses/$(warehouseId)).data.ownerId == request.auth.uid);
+      }
 
       match /products/{productId} {
-        allow list: if isOwner(userId);
-        allow get: if isOwner(userId) && isValidId(userId) && isValidId(productId);
+        allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+        allow get: if isSignedIn() &&
+                      isValidId(warehouseId) &&
+                      isValidId(productId) &&
+                      ((resource != null && request.auth.uid in existing().memberUids) || isWarehouseMember(warehouseId));
 
-        allow create: if isOwner(userId) &&
-                         isValidId(userId) &&
+        allow create: if isSignedIn() &&
+                         isValidId(warehouseId) &&
                          isValidId(productId) &&
+                         isWarehouseMember(warehouseId) &&
                          incoming().userId == request.auth.uid &&
+                         request.auth.uid in incoming().memberUids &&
                          incoming().keys().hasAll([
-                           'localId', 'userId', 'nameArabic', 'category', 'formatType',
+                           'localId', 'userId', 'memberUids', 'nameArabic', 'category', 'formatType',
                            'unit', 'packageQuantity', 'minimumStock', 'initialStock',
                            'active', 'updatedAtMillis', 'createdAt', 'updatedAt'
                          ]) &&
                          incoming().keys().hasOnly([
-                           'localId', 'userId', 'nameArabic', 'nameFrench', 'category',
+                           'localId', 'userId', 'memberUids', 'nameArabic', 'nameFrench', 'category',
                            'formatType', 'unit', 'packageQuantity', 'minimumStock',
                            'initialStock', 'notes', 'active', 'updatedAtMillis',
                            'createdAt', 'updatedAt'
                          ]) &&
-                         isValidProduct(incoming());
+                         isValidProduct(incoming(), true);
 
-        allow update: if isOwner(userId) &&
-                         isValidId(userId) &&
+        allow update: if isSignedIn() &&
+                         isValidId(warehouseId) &&
                          isValidId(productId) &&
-                         isValidProduct(incoming()) &&
+                         isWarehouseMember(warehouseId) &&
+                         request.auth.uid in existing().memberUids &&
+                         request.auth.uid in incoming().memberUids &&
+                         isValidProduct(incoming(), true) &&
                          incoming().userId == existing().userId &&
                          incoming().localId == existing().localId &&
                          incoming().createdAt == existing().createdAt &&
-                         incoming().diff(existing()).affectedKeys().hasOnly([
-                           'nameArabic', 'nameFrench', 'category', 'formatType', 'unit',
-                           'packageQuantity', 'minimumStock', 'initialStock', 'notes',
-                           'active', 'updatedAtMillis', 'updatedAt'
-                         ]);
+                         (
+                           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']) ||
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'memberUids', 'nameArabic', 'nameFrench', 'category', 'formatType', 'unit',
+                             'packageQuantity', 'minimumStock', 'initialStock', 'notes',
+                             'active', 'updatedAtMillis', 'updatedAt'
+                           ])
+                         );
 
-        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(productId);
+        allow delete: if isSignedIn() &&
+                         isValidId(warehouseId) &&
+                         isValidId(productId) &&
+                         isWarehouseMember(warehouseId) &&
+                         request.auth.uid in existing().memberUids;
       }
 
       match /variants/{variantId} {
-        allow list: if isOwner(userId);
-        allow get: if isOwner(userId) && isValidId(userId) && isValidId(variantId);
+        allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+        allow get: if isSignedIn() &&
+                      isValidId(warehouseId) &&
+                      isValidId(variantId) &&
+                      ((resource != null && request.auth.uid in existing().memberUids) || isWarehouseMember(warehouseId));
 
-        allow create: if isOwner(userId) &&
-                         isValidId(userId) &&
+        allow create: if isSignedIn() &&
+                         isValidId(warehouseId) &&
                          isValidId(variantId) &&
+                         isWarehouseMember(warehouseId) &&
                          incoming().userId == request.auth.uid &&
+                         request.auth.uid in incoming().memberUids &&
                          incoming().keys().hasAll([
-                           'localId', 'userId', 'productId', 'nameArabic',
+                           'localId', 'userId', 'memberUids', 'productId', 'nameArabic',
                            'initialStock', 'minimumStock', 'packageQuantity',
                            'active', 'updatedAtMillis', 'createdAt', 'updatedAt'
                          ]) &&
                          incoming().keys().hasOnly([
-                           'localId', 'userId', 'productId', 'nameArabic', 'nameFrench',
+                           'localId', 'userId', 'memberUids', 'productId', 'nameArabic', 'nameFrench',
                            'code', 'initialStock', 'minimumStock', 'packageQuantity',
                            'notes', 'active', 'updatedAtMillis', 'createdAt', 'updatedAt'
                          ]) &&
-                         isValidVariant(incoming());
+                         isValidVariant(incoming(), true);
 
-        allow update: if isOwner(userId) &&
-                         isValidId(userId) &&
+        allow update: if isSignedIn() &&
+                         isValidId(warehouseId) &&
                          isValidId(variantId) &&
-                         isValidVariant(incoming()) &&
+                         isWarehouseMember(warehouseId) &&
+                         request.auth.uid in existing().memberUids &&
+                         request.auth.uid in incoming().memberUids &&
+                         isValidVariant(incoming(), true) &&
                          incoming().userId == existing().userId &&
                          incoming().localId == existing().localId &&
                          incoming().productId == existing().productId &&
                          incoming().createdAt == existing().createdAt &&
-                         incoming().diff(existing()).affectedKeys().hasOnly([
-                           'nameArabic', 'nameFrench', 'code', 'initialStock',
-                           'minimumStock', 'packageQuantity', 'notes', 'active',
-                           'updatedAtMillis', 'updatedAt'
-                         ]);
+                         (
+                           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']) ||
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'memberUids', 'nameArabic', 'nameFrench', 'code', 'initialStock',
+                             'minimumStock', 'packageQuantity', 'notes', 'active',
+                             'updatedAtMillis', 'updatedAt'
+                           ])
+                         );
 
-        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(variantId);
+        allow delete: if isSignedIn() &&
+                         isValidId(warehouseId) &&
+                         isValidId(variantId) &&
+                         isWarehouseMember(warehouseId) &&
+                         request.auth.uid in existing().memberUids;
       }
 
       match /movements/{movementId} {
-        allow list: if isOwner(userId);
-        allow get: if isOwner(userId) && isValidId(userId) && isValidId(movementId);
+        allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+        allow get: if isSignedIn() &&
+                      isValidId(warehouseId) &&
+                      isValidId(movementId) &&
+                      ((resource != null && request.auth.uid in existing().memberUids) || isWarehouseMember(warehouseId));
 
-        allow create: if isOwner(userId) &&
-                         isValidId(userId) &&
+        allow create: if isSignedIn() &&
+                         isValidId(warehouseId) &&
                          isValidId(movementId) &&
+                         isWarehouseMember(warehouseId) &&
                          incoming().userId == request.auth.uid &&
+                         request.auth.uid in incoming().memberUids &&
                          incoming().keys().hasAll([
-                           'localId', 'userId', 'productId', 'movementType',
+                           'localId', 'userId', 'memberUids', 'productId', 'movementType',
                            'quantity', 'packageCount', 'dateMillis',
                            'isReversed', 'isDeleted', 'updatedAtMillis',
                            'createdAt', 'updatedAt'
                          ]) &&
                          incoming().keys().hasOnly([
-                           'localId', 'userId', 'productId', 'variantId', 'movementType',
+                           'localId', 'userId', 'memberUids', 'productId', 'variantId', 'movementType',
                            'quantity', 'packageCount', 'dateMillis', 'dateFormatted',
                            'source', 'destinationId', 'destinationName', 'destinationType',
                            'reason', 'responsiblePerson', 'referenceNumber', 'notes',
                            'isReversed', 'reversedByMovementId', 'isDeleted',
                            'updatedAtMillis', 'createdAt', 'updatedAt'
                          ]) &&
-                         isValidMovement(incoming());
+                         isValidMovement(incoming(), true);
 
-        allow update: if isOwner(userId) &&
-                         isValidId(userId) &&
+        allow update: if isSignedIn() &&
+                         isValidId(warehouseId) &&
                          isValidId(movementId) &&
-                         isValidMovement(incoming()) &&
+                         isWarehouseMember(warehouseId) &&
+                         request.auth.uid in existing().memberUids &&
+                         request.auth.uid in incoming().memberUids &&
+                         isValidMovement(incoming(), true) &&
                          incoming().userId == existing().userId &&
                          incoming().localId == existing().localId &&
                          incoming().productId == existing().productId &&
                          incoming().createdAt == existing().createdAt &&
                          (
-                           // Action: reverse movement
+                           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']) ||
                            (!existing().isReversed && incoming().isReversed &&
                             incoming().diff(existing()).affectedKeys().hasOnly([
-                              'isReversed', 'reversedByMovementId', 'updatedAtMillis', 'updatedAt'
+                              'memberUids', 'isReversed', 'reversedByMovementId', 'updatedAtMillis', 'updatedAt'
                             ])) ||
-                           // Action: soft-delete or full record update
                            incoming().diff(existing()).affectedKeys().hasOnly([
-                             'variantId', 'movementType', 'quantity', 'packageCount',
+                             'memberUids', 'variantId', 'movementType', 'quantity', 'packageCount',
                              'dateMillis', 'dateFormatted', 'source', 'destinationId',
                              'destinationName', 'destinationType', 'reason',
                              'responsiblePerson', 'referenceNumber', 'notes',
@@ -267,49 +424,179 @@ service cloud.firestore {
                            ])
                          );
 
+        allow delete: if isSignedIn() &&
+                         isValidId(warehouseId) &&
+                         isValidId(movementId) &&
+                         isWarehouseMember(warehouseId) &&
+                         request.auth.uid in existing().memberUids;
+      }
+
+      match /destinations/{destinationId} {
+        allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+        allow get: if isSignedIn() &&
+                      isValidId(warehouseId) &&
+                      isValidId(destinationId) &&
+                      ((resource != null && request.auth.uid in existing().memberUids) || isWarehouseMember(warehouseId));
+
+        allow create: if isSignedIn() &&
+                         isValidId(warehouseId) &&
+                         isValidId(destinationId) &&
+                         isWarehouseMember(warehouseId) &&
+                         incoming().userId == request.auth.uid &&
+                         request.auth.uid in incoming().memberUids &&
+                         incoming().keys().hasAll([
+                           'localId', 'userId', 'memberUids', 'name', 'type',
+                           'updatedAtMillis', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'localId', 'userId', 'memberUids', 'name', 'type', 'commune', 'province',
+                           'address', 'contactPerson', 'phone', 'notes',
+                           'updatedAtMillis', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidDestination(incoming(), true);
+
+        allow update: if isSignedIn() &&
+                         isValidId(warehouseId) &&
+                         isValidId(destinationId) &&
+                         isWarehouseMember(warehouseId) &&
+                         request.auth.uid in existing().memberUids &&
+                         request.auth.uid in incoming().memberUids &&
+                         isValidDestination(incoming(), true) &&
+                         incoming().userId == existing().userId &&
+                         incoming().localId == existing().localId &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']) ||
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'memberUids', 'name', 'type', 'commune', 'province', 'address',
+                             'contactPerson', 'phone', 'notes', 'updatedAtMillis', 'updatedAt'
+                           ])
+                         );
+
+        allow delete: if isSignedIn() &&
+                         isValidId(warehouseId) &&
+                         isValidId(destinationId) &&
+                         isWarehouseMember(warehouseId) &&
+                         request.auth.uid in existing().memberUids;
+      }
+
+      match /health_probes/{probeId} {
+        allow list: if isSignedIn() && existing().userId == request.auth.uid;
+        allow get: if isSignedIn() && isValidId(warehouseId) && isValidId(probeId) && isWarehouseMember(warehouseId);
+        allow create: if isSignedIn() &&
+                         isValidId(warehouseId) &&
+                         isValidId(probeId) &&
+                         isWarehouseMember(warehouseId) &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().keys().hasAll(['userId', 'probeId', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'probeId', 'createdAt']) &&
+                         isValidHealthProbe(incoming());
+        allow update: if false;
+        allow delete: if isSignedIn() &&
+                         isValidId(warehouseId) &&
+                         isValidId(probeId) &&
+                         existing().userId == request.auth.uid;
+      }
+    }
+
+    // ==================== Private User Profile & Legacy Migration Scope ====================
+
+    match /users/{userId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll(['userId', 'fullName', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'fullName', 'jobTitle', 'email', 'phone', 'activeWarehouseId', 'createdAt', 'updatedAt']) &&
+                       isValidUserProfile(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'jobTitle', 'email', 'phone', 'activeWarehouseId', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /products/{productId} {
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(productId);
+        allow create: if isOwner(userId) && isValidId(userId) && isValidId(productId) &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().keys().hasAll(['localId', 'userId', 'nameArabic', 'category', 'formatType', 'unit', 'packageQuantity', 'minimumStock', 'initialStock', 'active', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['localId', 'userId', 'nameArabic', 'nameFrench', 'category', 'formatType', 'unit', 'packageQuantity', 'minimumStock', 'initialStock', 'notes', 'active', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
+                         isValidProduct(incoming(), false);
+        allow update: if isOwner(userId) && isValidId(userId) && isValidId(productId) &&
+                         isValidProduct(incoming(), false) &&
+                         incoming().userId == existing().userId &&
+                         incoming().localId == existing().localId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['nameArabic', 'nameFrench', 'category', 'formatType', 'unit', 'packageQuantity', 'minimumStock', 'initialStock', 'notes', 'active', 'updatedAtMillis', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(productId);
+      }
+
+      match /variants/{variantId} {
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(variantId);
+        allow create: if isOwner(userId) && isValidId(userId) && isValidId(variantId) &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().keys().hasAll(['localId', 'userId', 'productId', 'nameArabic', 'initialStock', 'minimumStock', 'packageQuantity', 'active', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['localId', 'userId', 'productId', 'nameArabic', 'nameFrench', 'code', 'initialStock', 'minimumStock', 'packageQuantity', 'notes', 'active', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
+                         isValidVariant(incoming(), false);
+        allow update: if isOwner(userId) && isValidId(userId) && isValidId(variantId) &&
+                         isValidVariant(incoming(), false) &&
+                         incoming().userId == existing().userId &&
+                         incoming().localId == existing().localId &&
+                         incoming().productId == existing().productId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['nameArabic', 'nameFrench', 'code', 'initialStock', 'minimumStock', 'packageQuantity', 'notes', 'active', 'updatedAtMillis', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(variantId);
+      }
+
+      match /movements/{movementId} {
+        allow list: if isOwner(userId);
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(movementId);
+        allow create: if isOwner(userId) && isValidId(userId) && isValidId(movementId) &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().keys().hasAll(['localId', 'userId', 'productId', 'movementType', 'quantity', 'packageCount', 'dateMillis', 'isReversed', 'isDeleted', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['localId', 'userId', 'productId', 'variantId', 'movementType', 'quantity', 'packageCount', 'dateMillis', 'dateFormatted', 'source', 'destinationId', 'destinationName', 'destinationType', 'reason', 'responsiblePerson', 'referenceNumber', 'notes', 'isReversed', 'reversedByMovementId', 'isDeleted', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
+                         isValidMovement(incoming(), false);
+        allow update: if isOwner(userId) && isValidId(userId) && isValidId(movementId) &&
+                         isValidMovement(incoming(), false) &&
+                         incoming().userId == existing().userId &&
+                         incoming().localId == existing().localId &&
+                         incoming().productId == existing().productId &&
+                         incoming().createdAt == existing().createdAt &&
+                         ((!existing().isReversed && incoming().isReversed &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['isReversed', 'reversedByMovementId', 'updatedAtMillis', 'updatedAt'])) ||
+                          incoming().diff(existing()).affectedKeys().hasOnly(['variantId', 'movementType', 'quantity', 'packageCount', 'dateMillis', 'dateFormatted', 'source', 'destinationId', 'destinationName', 'destinationType', 'reason', 'responsiblePerson', 'referenceNumber', 'notes', 'isReversed', 'reversedByMovementId', 'isDeleted', 'updatedAtMillis', 'updatedAt']));
         allow delete: if isOwner(userId) && isValidId(userId) && isValidId(movementId);
       }
 
       match /destinations/{destinationId} {
         allow list: if isOwner(userId);
         allow get: if isOwner(userId) && isValidId(userId) && isValidId(destinationId);
-
-        allow create: if isOwner(userId) &&
-                         isValidId(userId) &&
-                         isValidId(destinationId) &&
+        allow create: if isOwner(userId) && isValidId(userId) && isValidId(destinationId) &&
                          incoming().userId == request.auth.uid &&
-                         incoming().keys().hasAll([
-                           'localId', 'userId', 'name', 'type',
-                           'updatedAtMillis', 'createdAt', 'updatedAt'
-                         ]) &&
-                         incoming().keys().hasOnly([
-                           'localId', 'userId', 'name', 'type', 'commune', 'province',
-                           'address', 'contactPerson', 'phone', 'notes',
-                           'updatedAtMillis', 'createdAt', 'updatedAt'
-                         ]) &&
-                         isValidDestination(incoming());
-
-        allow update: if isOwner(userId) &&
-                         isValidId(userId) &&
-                         isValidId(destinationId) &&
-                         isValidDestination(incoming()) &&
+                         incoming().keys().hasAll(['localId', 'userId', 'name', 'type', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['localId', 'userId', 'name', 'type', 'commune', 'province', 'address', 'contactPerson', 'phone', 'notes', 'updatedAtMillis', 'createdAt', 'updatedAt']) &&
+                         isValidDestination(incoming(), false);
+        allow update: if isOwner(userId) && isValidId(userId) && isValidId(destinationId) &&
+                         isValidDestination(incoming(), false) &&
                          incoming().userId == existing().userId &&
                          incoming().localId == existing().localId &&
                          incoming().createdAt == existing().createdAt &&
-                         incoming().diff(existing()).affectedKeys().hasOnly([
-                           'name', 'type', 'commune', 'province', 'address',
-                           'contactPerson', 'phone', 'notes', 'updatedAtMillis', 'updatedAt'
-                         ]);
-
+                         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'type', 'commune', 'province', 'address', 'contactPerson', 'phone', 'notes', 'updatedAtMillis', 'updatedAt']);
         allow delete: if isOwner(userId) && isValidId(userId) && isValidId(destinationId);
       }
 
       match /health_probes/{probeId} {
         allow list: if isOwner(userId);
         allow get: if isOwner(userId) && isValidId(userId) && isValidId(probeId);
-        allow create: if isOwner(userId) &&
-                         isValidId(userId) &&
-                         isValidId(probeId) &&
+        allow create: if isOwner(userId) && isValidId(userId) && isValidId(probeId) &&
                          incoming().userId == request.auth.uid &&
                          incoming().keys().hasAll(['userId', 'probeId', 'createdAt']) &&
                          incoming().keys().hasOnly(['userId', 'probeId', 'createdAt']) &&

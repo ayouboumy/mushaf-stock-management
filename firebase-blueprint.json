@@ -2,7 +2,7 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Authenticated staff member profile stored privately under their UID.",
+      "description": "Authenticated staff member profile and active shared warehouse pointer stored privately under their UID.",
       "type": "object",
       "properties": {
         "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
@@ -10,18 +10,50 @@
         "jobTitle": { "type": "string", "description": "Staff member job title or role label." },
         "email": { "type": "string", "description": "Staff email address." },
         "phone": { "type": "string", "description": "Optional phone number." },
+        "activeWarehouseId": { "type": "string", "description": "Active shared warehouse ID for multi-device sync." },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp updated via FieldValue.serverTimestamp()." }
       },
       "required": ["userId", "fullName", "createdAt", "updatedAt"]
     },
+    "Warehouse": {
+      "title": "Warehouse",
+      "description": "Shared Mushaf warehouse workspace synced across authorized devices and staff accounts.",
+      "type": "object",
+      "properties": {
+        "warehouseId": { "type": "string", "description": "Unique warehouse identifier." },
+        "name": { "type": "string", "description": "Warehouse display name." },
+        "ownerId": { "type": "string", "description": "Creator Firebase Auth UID." },
+        "joinCode": { "type": "string", "description": "Invite verification code required for new members to join." },
+        "memberUids": { "type": "array", "description": "Authorized member UIDs (max 50)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp updated via FieldValue.serverTimestamp()." }
+      },
+      "required": ["warehouseId", "name", "ownerId", "joinCode", "memberUids", "createdAt", "updatedAt"]
+    },
+    "WarehouseMember": {
+      "title": "WarehouseMember",
+      "description": "Verified membership record inside a shared warehouse.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Member Firebase Auth UID." },
+        "warehouseId": { "type": "string", "description": "Parent warehouse identifier." },
+        "role": { "type": "string", "enum": ["OWNER", "MEMBER"], "description": "Member role." },
+        "fullName": { "type": "string", "description": "Member display name." },
+        "joinCode": { "type": "string", "description": "Join code validated on membership creation." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp updated via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "warehouseId", "role", "fullName", "joinCode", "createdAt", "updatedAt"]
+    },
     "Product": {
       "title": "Product",
-      "description": "Mushaf product catalog item owned by a user.",
+      "description": "Mushaf product catalog item synced inside a warehouse or legacy user workspace.",
       "type": "object",
       "properties": {
         "localId": { "type": "integer", "description": "Room numeric primary key (document ID)." },
-        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "userId": { "type": "string", "description": "Creator Firebase Auth UID." },
+        "memberUids": { "type": "array", "description": "Authorized warehouse member UIDs for flat list authorization." },
         "nameArabic": { "type": "string", "description": "Arabic product name." },
         "nameFrench": { "type": "string", "description": "French product name." },
         "category": { "type": "string", "description": "Product category." },
@@ -44,7 +76,8 @@
       "type": "object",
       "properties": {
         "localId": { "type": "integer", "description": "Room numeric primary key." },
-        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "userId": { "type": "string", "description": "Creator Firebase Auth UID." },
+        "memberUids": { "type": "array", "description": "Authorized warehouse member UIDs." },
         "productId": { "type": "integer", "description": "Parent product local ID." },
         "nameArabic": { "type": "string", "description": "Variant Arabic name." },
         "nameFrench": { "type": "string", "description": "Variant French name." },
@@ -66,7 +99,8 @@
       "type": "object",
       "properties": {
         "localId": { "type": "integer", "description": "Room numeric primary key." },
-        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "userId": { "type": "string", "description": "Creator Firebase Auth UID." },
+        "memberUids": { "type": "array", "description": "Authorized warehouse member UIDs." },
         "productId": { "type": "integer", "description": "Related product local ID." },
         "variantId": { "type": "integer", "description": "Optional variant local ID." },
         "movementType": { "type": "string", "enum": ["STOCK_IN", "STOCK_OUT", "ADJUSTMENT", "OPENING_BALANCE"], "description": "Movement type." },
@@ -97,7 +131,8 @@
       "type": "object",
       "properties": {
         "localId": { "type": "integer", "description": "Room numeric primary key." },
-        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "userId": { "type": "string", "description": "Creator Firebase Auth UID." },
+        "memberUids": { "type": "array", "description": "Authorized warehouse member UIDs." },
         "name": { "type": "string", "description": "Destination name." },
         "type": { "type": "string", "description": "Destination category." },
         "commune": { "type": "string", "description": "Commune name." },
@@ -131,23 +166,51 @@
     },
     "/users/{userId}/products/{productId}": {
       "schema": { "$ref": "#/entities/Product" },
-      "description": "User's Mushaf products collection."
+      "description": "Legacy user-scoped Mushaf products collection (migrated to shared warehouse)."
     },
     "/users/{userId}/variants/{variantId}": {
       "schema": { "$ref": "#/entities/ProductVariant" },
-      "description": "User's product variants collection."
+      "description": "Legacy user-scoped product variants collection."
     },
     "/users/{userId}/movements/{movementId}": {
       "schema": { "$ref": "#/entities/StockMovement" },
-      "description": "User's stock movements collection."
+      "description": "Legacy user-scoped stock movements collection."
     },
     "/users/{userId}/destinations/{destinationId}": {
       "schema": { "$ref": "#/entities/Destination" },
-      "description": "User's distribution destinations collection."
+      "description": "Legacy user-scoped distribution destinations collection."
     },
     "/users/{userId}/health_probes/{probeId}": {
       "schema": { "$ref": "#/entities/HealthProbe" },
-      "description": "Ephemeral diagnostic health probe documents."
+      "description": "Legacy user-scoped health probe documents."
+    },
+    "/warehouses/{warehouseId}": {
+      "schema": { "$ref": "#/entities/Warehouse" },
+      "description": "Shared Mushaf warehouse metadata and member roster."
+    },
+    "/warehouses/{warehouseId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/WarehouseMember" },
+      "description": "Verified warehouse membership documents."
+    },
+    "/warehouses/{warehouseId}/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Shared warehouse Mushaf products synced across devices."
+    },
+    "/warehouses/{warehouseId}/variants/{variantId}": {
+      "schema": { "$ref": "#/entities/ProductVariant" },
+      "description": "Shared warehouse product variants synced across devices."
+    },
+    "/warehouses/{warehouseId}/movements/{movementId}": {
+      "schema": { "$ref": "#/entities/StockMovement" },
+      "description": "Shared warehouse stock movements synced across devices."
+    },
+    "/warehouses/{warehouseId}/destinations/{destinationId}": {
+      "schema": { "$ref": "#/entities/Destination" },
+      "description": "Shared warehouse distribution destinations synced across devices."
+    },
+    "/warehouses/{warehouseId}/health_probes/{probeId}": {
+      "schema": { "$ref": "#/entities/HealthProbe" },
+      "description": "Ephemeral diagnostic health probes inside shared warehouse."
     }
   }
 }

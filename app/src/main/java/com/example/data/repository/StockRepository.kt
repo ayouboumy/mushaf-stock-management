@@ -84,6 +84,19 @@ class StockRepository(
 
     val activeListenersMap = syncManager.activeListenersMap
     val diagnosticReport = syncManager.diagnosticReport
+    val activeWarehouseInfo = syncManager.activeWarehouseInfo
+
+    suspend fun joinWarehouseByShareCode(
+        shareCode: String,
+        displayName: String,
+        mergeLocalData: Boolean = false
+    ) = syncManager.joinWarehouseByShareCode(shareCode, displayName, mergeLocalData)
+
+    suspend fun switchToPersonalWarehouse(displayName: String) =
+        syncManager.switchToPersonalWarehouse(displayName)
+
+    suspend fun regenerateWarehouseJoinCode() =
+        syncManager.regenerateWarehouseJoinCode()
 
     val allProducts: Flow<List<ProductEntity>> = productDao.getActiveProducts()
     val distinctCategories: Flow<List<String>> = productDao.getDistinctCategories()

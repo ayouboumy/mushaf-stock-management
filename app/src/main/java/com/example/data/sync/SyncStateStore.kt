@@ -11,7 +11,8 @@ enum class SyncEntityType(val keyPrefix: String) {
 }
 
 /**
- * Persists lightweight sync ownership & pending state per collection so sync merges can distinguish:
+ * Persists lightweight sync ownership & pending state per collection and workspace scope
+ * so sync merges can distinguish:
  * 1) Records previously synced with Firestore (safe to prune if deleted on server by another user)
  * 2) Records created/modified locally that have NOT yet been confirmed uploaded (NEVER prune locally)
  * 3) Records deleted locally whose cloud deletion is still pending retry
@@ -23,6 +24,18 @@ class SyncStateStore(context: Context?) {
 
     private val lock = Any()
     private val inMemorySets = mutableMapOf<String, MutableSet<Long>>()
+    private var currentScope: String = "default"
+
+    fun setScope(scope: String) {
+        val sanitized = scope.trim().ifBlank { "default" }
+        synchronized(lock) {
+            currentScope = sanitized
+        }
+    }
+
+    fun getScope(): String = synchronized(lock) { currentScope }
+
+    private fun scopedPrefix(): String = if (currentScope == "default") "" else "${currentScope}_"
 
     private fun loadSetLocked(key: String): MutableSet<Long> {
         val current = inMemorySets[key]
@@ -41,20 +54,22 @@ class SyncStateStore(context: Context?) {
         prefs?.edit()?.putStringSet(key, set.map { it.toString() }.toSet())?.apply()
     }
 
-    private fun knownKey(type: SyncEntityType) = "known_${type.keyPrefix}"
-    private fun pendingPushKey(type: SyncEntityType) = "pending_push_${type.keyPrefix}"
-    private fun pendingDeleteKey(type: SyncEntityType) = "pending_delete_${type.keyPrefix}"
+    private fun knownKey(type: SyncEntityType) = "${scopedPrefix()}known_${type.keyPrefix}"
+    private fun pendingPushKey(type: SyncEntityType) = "${scopedPrefix()}pending_push_${type.keyPrefix}"
+    private fun pendingDeleteKey(type: SyncEntityType) = "${scopedPrefix()}pending_delete_${type.keyPrefix}"
 
     fun markPendingPush(type: SyncEntityType, id: Long) {
         if (id <= 0L) return
         synchronized(lock) {
-            val pushSet = loadSetLocked(pendingPushKey(type))
+            val pKey = pendingPushKey(type)
+            val pushSet = loadSetLocked(pKey)
             if (pushSet.add(id)) {
-                saveSetLocked(pendingPushKey(type), pushSet)
+                saveSetLocked(pKey, pushSet)
             }
-            val delSet = loadSetLocked(pendingDeleteKey(type))
+            val dKey = pendingDeleteKey(type)
+            val delSet = loadSetLocked(dKey)
             if (delSet.remove(id)) {
-                saveSetLocked(pendingDeleteKey(type), delSet)
+                saveSetLocked(dKey, delSet)
             }
         }
     }
@@ -62,13 +77,15 @@ class SyncStateStore(context: Context?) {
     fun markPushSucceeded(type: SyncEntityType, id: Long) {
         if (id <= 0L) return
         synchronized(lock) {
-            val pushSet = loadSetLocked(pendingPushKey(type))
+            val pKey = pendingPushKey(type)
+            val pushSet = loadSetLocked(pKey)
             if (pushSet.remove(id)) {
-                saveSetLocked(pendingPushKey(type), pushSet)
+                saveSetLocked(pKey, pushSet)
             }
-            val knownSet = loadSetLocked(knownKey(type))
+            val kKey = knownKey(type)
+            val knownSet = loadSetLocked(kKey)
             if (knownSet.add(id)) {
-                saveSetLocked(knownKey(type), knownSet)
+                saveSetLocked(kKey, knownSet)
             }
         }
     }
@@ -76,9 +93,10 @@ class SyncStateStore(context: Context?) {
     fun markKnownCloud(type: SyncEntityType, id: Long) {
         if (id <= 0L) return
         synchronized(lock) {
-            val knownSet = loadSetLocked(knownKey(type))
+            val kKey = knownKey(type)
+            val knownSet = loadSetLocked(kKey)
             if (knownSet.add(id)) {
-                saveSetLocked(knownKey(type), knownSet)
+                saveSetLocked(kKey, knownSet)
             }
         }
     }
@@ -86,13 +104,15 @@ class SyncStateStore(context: Context?) {
     fun markRemovedFromCloud(type: SyncEntityType, id: Long) {
         if (id <= 0L) return
         synchronized(lock) {
-            val knownSet = loadSetLocked(knownKey(type))
+            val kKey = knownKey(type)
+            val knownSet = loadSetLocked(kKey)
             if (knownSet.remove(id)) {
-                saveSetLocked(knownKey(type), knownSet)
+                saveSetLocked(kKey, knownSet)
             }
-            val pushSet = loadSetLocked(pendingPushKey(type))
+            val pKey = pendingPushKey(type)
+            val pushSet = loadSetLocked(pKey)
             if (pushSet.remove(id)) {
-                saveSetLocked(pendingPushKey(type), pushSet)
+                saveSetLocked(pKey, pushSet)
             }
         }
     }
@@ -100,17 +120,20 @@ class SyncStateStore(context: Context?) {
     fun markPendingDelete(type: SyncEntityType, id: Long) {
         if (id <= 0L) return
         synchronized(lock) {
-            val pushSet = loadSetLocked(pendingPushKey(type))
+            val pKey = pendingPushKey(type)
+            val pushSet = loadSetLocked(pKey)
             if (pushSet.remove(id)) {
-                saveSetLocked(pendingPushKey(type), pushSet)
+                saveSetLocked(pKey, pushSet)
             }
-            val knownSet = loadSetLocked(knownKey(type))
+            val kKey = knownKey(type)
+            val knownSet = loadSetLocked(kKey)
             if (knownSet.remove(id)) {
-                saveSetLocked(knownKey(type), knownSet)
+                saveSetLocked(kKey, knownSet)
             }
-            val delSet = loadSetLocked(pendingDeleteKey(type))
+            val dKey = pendingDeleteKey(type)
+            val delSet = loadSetLocked(dKey)
             if (delSet.add(id)) {
-                saveSetLocked(pendingDeleteKey(type), delSet)
+                saveSetLocked(dKey, delSet)
             }
         }
     }
@@ -118,13 +141,15 @@ class SyncStateStore(context: Context?) {
     fun markDeleteSucceeded(type: SyncEntityType, id: Long) {
         if (id <= 0L) return
         synchronized(lock) {
-            val delSet = loadSetLocked(pendingDeleteKey(type))
+            val dKey = pendingDeleteKey(type)
+            val delSet = loadSetLocked(dKey)
             if (delSet.remove(id)) {
-                saveSetLocked(pendingDeleteKey(type), delSet)
+                saveSetLocked(dKey, delSet)
             }
-            val knownSet = loadSetLocked(knownKey(type))
+            val kKey = knownKey(type)
+            val knownSet = loadSetLocked(kKey)
             if (knownSet.remove(id)) {
-                saveSetLocked(knownKey(type), knownSet)
+                saveSetLocked(kKey, knownSet)
             }
         }
     }
