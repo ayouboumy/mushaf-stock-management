@@ -71,6 +71,12 @@ class StockViewModel(
         val MASTER_ADMIN_CODES = setOf("2026", "ADMIN2026", "MUSHAF2026", "ADMIN@2026")
     }
 
+    private val previousSavedUid: String = prefs.getString("user_id", "") ?: ""
+    @Volatile
+    private var initialStartupCompleted = false
+    @Volatile
+    private var lastForegroundSyncMs: Long = 0L
+
     private val _currentUser = MutableStateFlow(buildInitialUserProfile())
     val currentUser: StateFlow<UserProfile> = _currentUser.asStateFlow()
 
@@ -417,6 +423,10 @@ class StockViewModel(
     }
 
     fun onAppForegrounded() {
+        if (!initialStartupCompleted) return
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastForegroundSyncMs < 4_000L) return
+        lastForegroundSyncMs = nowMs
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 repository.syncManager.ensureCollectionListenersActive()
@@ -505,15 +515,26 @@ class StockViewModel(
 
     init {
         refreshNextVoucherNumber()
-        repository.startCloudSyncIfAuthenticated()
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (previousSavedUid.isNotBlank() && previousSavedUid != currentUserId) {
+                    repository.syncManager.resetLocalStateForAccountSwitch()
+                }
+                repository.syncManager.ensureActiveWarehouseInitialized(
+                    uid = currentUserId,
+                    displayName = _currentUser.value.fullName
+                )
+                repository.startCloudSyncIfAuthenticated()
+                repository.initialCloudSyncAndSeed()
                 repository.syncManager.syncUserProfile(_currentUser.value)
                 repository.syncManager.diagnoseConnection()
-                repository.initialCloudSyncAndSeed()
             } catch (e: Exception) {
                 android.util.Log.e("StockViewModel", "Error in initial cloud sync", e)
+            } finally {
+                lastForegroundSyncMs = System.currentTimeMillis()
+                initialStartupCompleted = true
             }
+            refreshNextVoucherNumber()
             generateReport()
         }
     }

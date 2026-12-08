@@ -29,6 +29,28 @@ class SyncStateStore(context: Context?) {
     fun setScope(scope: String) {
         val sanitized = scope.trim().ifBlank { "default" }
         synchronized(lock) {
+            if (sanitized != "default" && prefs != null && !prefs.getBoolean("migrated_default_scope", false)) {
+                val editor = prefs.edit()
+                for (type in SyncEntityType.entries) {
+                    val legacyKeys = listOf(
+                        "known_${type.keyPrefix}" to "${sanitized}_known_${type.keyPrefix}",
+                        "pending_push_${type.keyPrefix}" to "${sanitized}_pending_push_${type.keyPrefix}",
+                        "pending_delete_${type.keyPrefix}" to "${sanitized}_pending_delete_${type.keyPrefix}"
+                    )
+                    for ((legacyKey, targetKey) in legacyKeys) {
+                        val legacySet = loadSetLocked(legacyKey)
+                        if (legacySet.isNotEmpty()) {
+                            val targetSet = loadSetLocked(targetKey)
+                            if (targetSet.addAll(legacySet)) {
+                                editor.putStringSet(targetKey, targetSet.map { it.toString() }.toSet())
+                            }
+                            inMemorySets[legacyKey]?.clear()
+                            editor.remove(legacyKey)
+                        }
+                    }
+                }
+                editor.putBoolean("migrated_default_scope", true).apply()
+            }
             currentScope = sanitized
         }
     }

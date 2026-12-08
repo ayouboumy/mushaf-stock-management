@@ -207,6 +207,8 @@ class FirebaseSyncManager(
     private var userProfileListener: ListenerRegistration? = null
     private var warehouseDocListener: ListenerRegistration? = null
     @Volatile
+    private var listenerGeneration: Long = 0L
+    @Volatile
     private var listeningUid: String? = null
     @Volatile
     private var listeningWarehouseId: String? = null
@@ -214,6 +216,8 @@ class FirebaseSyncManager(
     private var resolvedUid: String? = null
     @Volatile
     private var resolvedWarehouseId: String? = null
+    @Volatile
+    private var resolvedFromServer: Boolean = false
 
     private val _activeWarehouseInfo = MutableStateFlow<WarehouseInfo?>(null)
     val activeWarehouseInfo: StateFlow<WarehouseInfo?> = _activeWarehouseInfo.asStateFlow()
@@ -260,26 +264,47 @@ class FirebaseSyncManager(
         return (listOf(uid) + fromInfo).filter { it.isNotBlank() }.distinct().take(50)
     }
 
-    private fun cacheActiveWarehouse(uid: String, warehouseId: String) {
+    private fun cacheActiveWarehouse(uid: String, warehouseId: String, persist: Boolean = true) {
         resolvedUid = uid
         resolvedWarehouseId = warehouseId
         syncStore.setScope("${uid}_$warehouseId")
-        syncPrefs?.edit()?.putString("active_warehouse_id_$uid", warehouseId)?.apply()
+        if (persist) {
+            syncPrefs?.edit()?.putString("active_warehouse_id_$uid", warehouseId)?.apply()
+        }
     }
 
-    private suspend fun getDocServerOrDefault(ref: DocumentReference): DocumentSnapshot? {
+    private data class DocFetchResult(
+        val snapshot: DocumentSnapshot?,
+        val isFromServer: Boolean
+    )
+
+    private suspend fun getDocWithOrigin(ref: DocumentReference): DocFetchResult {
         return try {
-            withTimeoutOrNull(6000) { ref.get(Source.SERVER).await() }
-                ?: withTimeoutOrNull(3000) { ref.get(Source.DEFAULT).await() }
+            val serverSnap = withTimeoutOrNull(8000) { ref.get(Source.SERVER).await() }
+            if (serverSnap != null) {
+                DocFetchResult(serverSnap, isFromServer = true)
+            } else {
+                val cacheSnap = try {
+                    withTimeoutOrNull(3000) { ref.get(Source.CACHE).await() }
+                } catch (_: Exception) {
+                    null
+                }
+                DocFetchResult(cacheSnap, isFromServer = false)
+            }
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            try {
+        } catch (_: Exception) {
+            val cacheSnap = try {
                 withTimeoutOrNull(3000) { ref.get(Source.CACHE).await() }
             } catch (_: Exception) {
                 null
             }
+            DocFetchResult(cacheSnap, isFromServer = false)
         }
+    }
+
+    private suspend fun getDocServerOrDefault(ref: DocumentReference): DocumentSnapshot? {
+        return getDocWithOrigin(ref).snapshot
     }
 
     private fun parseWarehouseInfo(doc: DocumentSnapshot): WarehouseInfo? {
@@ -300,19 +325,64 @@ class FirebaseSyncManager(
         )
     }
 
+    suspend fun resetLocalStateForAccountSwitch() = withContext(Dispatchers.IO) {
+        isClearingInProgress = true
+        try {
+            stopListeners()
+            resolvedUid = null
+            resolvedWarehouseId = null
+            resolvedFromServer = false
+            _activeWarehouseInfo.value = null
+            syncStore.clearAll()
+            database.stockMovementDao().clearAllMovements()
+            database.productVariantDao().clearAllVariants()
+            database.productDao().clearAllProducts()
+            database.destinationDao().clearAllDestinations()
+        } finally {
+            isClearingInProgress = false
+        }
+    }
+
+    private suspend fun ensureOwnerMemberDocExists(warehouseId: String, uid: String, info: WarehouseInfo, displayName: String) {
+        if (info.ownerId != uid) return
+        try {
+            val memberRef = warehouseMemberDoc(warehouseId, uid)
+            val memberRes = getDocWithOrigin(memberRef)
+            if (memberRes.isFromServer && memberRes.snapshot != null && !memberRes.snapshot.exists()) {
+                val safeName = normalizeNonEmpty(displayName, "المكلف بالمستودع", 120)
+                memberRef.set(
+                    mapOf(
+                        "userId" to uid,
+                        "warehouseId" to warehouseId,
+                        "role" to "OWNER",
+                        "fullName" to safeName,
+                        "joinCode" to info.joinCode.ifBlank { generateJoinCode() },
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("FirebaseSync", "Owner member doc check notice: ${e.message}")
+        }
+    }
+
     /**
      * Resolves or creates the authenticated user's active warehouse workspace.
-     * - If the user already has `activeWarehouseId` stored on `/users/{uid}` (e.g. set on another phone with the same Google account),
-     *   this device automatically connects to that exact same warehouse.
-     * - Otherwise creates `/warehouses/wh_{uid}` and `/warehouses/wh_{uid}/members/{uid}` atomically.
-     * - Also performs a one-time non-destructive migration of any legacy `/users/{uid}/...` records.
+     * Never creates a new warehouse or overwrites `/users/{uid}.activeWarehouseId` on network timeout/failure.
      */
     suspend fun ensureActiveWarehouseInitialized(
         uid: String = requireUserId(),
         displayName: String = auth.currentUser?.displayName?.takeIf { it.isNotBlank() } ?: "المكلف بالمستودع"
     ): String = warehouseMutex.withLock {
         val currentResolved = resolvedWarehouseId
-        if (resolvedUid == uid && !currentResolved.isNullOrBlank() && _activeWarehouseInfo.value?.warehouseId == currentResolved) {
+        if (resolvedUid == uid &&
+            !currentResolved.isNullOrBlank() &&
+            resolvedFromServer &&
+            _activeWarehouseInfo.value?.warehouseId == currentResolved
+        ) {
             syncStore.setScope("${uid}_$currentResolved")
             return@withLock currentResolved
         }
@@ -321,24 +391,51 @@ class FirebaseSyncManager(
         val cachedLocalWhId = syncPrefs?.getString("active_warehouse_id_$uid", null)?.takeIf { it.isNotBlank() }
 
         // Check /users/{uid} on server so same-account devices always stay pointed at the same warehouse
-        val userSnap = getDocServerOrDefault(userDoc(uid))
+        val userRes = getDocWithOrigin(userDoc(uid))
+        val userSnap = userRes.snapshot
         val remoteWhId = userSnap?.getString("activeWarehouseId")?.takeIf { it.isNotBlank() }
         var targetWhId = remoteWhId ?: cachedLocalWhId ?: defaultWhId
 
-        var whSnap = getDocServerOrDefault(warehouseDoc(targetWhId))
-        var whInfo = whSnap?.let { parseWarehouseInfo(it) }
+        var whRes = getDocWithOrigin(warehouseDoc(targetWhId))
+        var whInfo = whRes.snapshot?.let { parseWarehouseInfo(it) }
+        var fallbackFromRemovedSharedWh = false
 
-        // If user was removed from a shared warehouse or it no longer exists, fall back to their own personal warehouse
-        if (whInfo != null && uid !in whInfo.memberUids && whInfo.ownerId != uid) {
-            if (targetWhId != defaultWhId) {
+        // Only evaluate membership removal or missing shared warehouse when confirmed by server
+        if (whRes.isFromServer) {
+            if (whInfo != null && uid !in whInfo.memberUids && whInfo.ownerId != uid) {
+                if (targetWhId != defaultWhId) {
+                    fallbackFromRemovedSharedWh = true
+                    targetWhId = defaultWhId
+                    whRes = getDocWithOrigin(warehouseDoc(targetWhId))
+                    whInfo = whRes.snapshot?.let { parseWarehouseInfo(it) }
+                }
+            } else if (whInfo == null && targetWhId != defaultWhId) {
+                fallbackFromRemovedSharedWh = true
                 targetWhId = defaultWhId
-                whSnap = getDocServerOrDefault(warehouseDoc(targetWhId))
-                whInfo = whSnap?.let { parseWarehouseInfo(it) }
+                whRes = getDocWithOrigin(warehouseDoc(targetWhId))
+                whInfo = whRes.snapshot?.let { parseWarehouseInfo(it) }
             }
         }
 
+        var createdOnServer = false
         if (whInfo == null) {
-            // Create warehouse + owner member atomically
+            if (!whRes.isFromServer) {
+                // Offline / server timeout: NEVER create a blank warehouse or overwrite remote activeWarehouseId!
+                resolvedFromServer = false
+                if (_activeWarehouseInfo.value?.warehouseId != targetWhId) {
+                    _activeWarehouseInfo.value = WarehouseInfo(
+                        warehouseId = targetWhId,
+                        name = "مستودع المصاحف الشريفة",
+                        ownerId = uid,
+                        joinCode = "",
+                        memberUids = listOf(uid)
+                    )
+                }
+                cacheActiveWarehouse(uid, targetWhId, persist = cachedLocalWhId == null)
+                return@withLock targetWhId
+            }
+
+            // Server confirmed warehouseDoc(targetWhId) does not exist -> create warehouse + owner member atomically
             val code = generateJoinCode()
             val safeName = normalizeNonEmpty(displayName, "المكلف بالمستودع", 120)
             val batch = firestore.batch()
@@ -369,24 +466,12 @@ class FirebaseSyncManager(
                 )
             )
             try {
-                withTimeoutOrNull(10_000) { batch.commit().await() }
-                whInfo = WarehouseInfo(
-                    warehouseId = targetWhId,
-                    name = "مستودع المصاحف الشريفة",
-                    ownerId = uid,
-                    joinCode = code,
-                    memberUids = listOf(uid)
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                // Re-read in case another device on the same account created it concurrently
-                val retrySnap = getDocServerOrDefault(whRef)
-                val parsedRetry = retrySnap?.let { parseWarehouseInfo(it) }
-                if (parsedRetry != null) {
-                    whInfo = parsedRetry
-                } else {
-                    handleFirestoreError(e, OperationType.WRITE, whRef.path)
+                val committed = withTimeoutOrNull(10_000) {
+                    batch.commit().await()
+                    true
+                } ?: false
+                if (committed) {
+                    createdOnServer = true
                     whInfo = WarehouseInfo(
                         warehouseId = targetWhId,
                         name = "مستودع المصاحف الشريفة",
@@ -395,25 +480,58 @@ class FirebaseSyncManager(
                         memberUids = listOf(uid)
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val retryRes = getDocWithOrigin(whRef)
+                val parsedRetry = retryRes.snapshot?.let { parseWarehouseInfo(it) }
+                if (parsedRetry != null) {
+                    whInfo = parsedRetry
+                    createdOnServer = retryRes.isFromServer
+                } else {
+                    handleFirestoreError(e, OperationType.WRITE, whRef.path)
+                }
             }
+            if (whInfo == null) {
+                resolvedFromServer = false
+                if (_activeWarehouseInfo.value?.warehouseId != targetWhId) {
+                    _activeWarehouseInfo.value = WarehouseInfo(
+                        warehouseId = targetWhId,
+                        name = "مستودع المصاحف الشريفة",
+                        ownerId = uid,
+                        joinCode = "",
+                        memberUids = listOf(uid)
+                    )
+                }
+                cacheActiveWarehouse(uid, targetWhId, persist = cachedLocalWhId == null)
+                return@withLock targetWhId
+            }
+        } else {
+            ensureOwnerMemberDocExists(targetWhId, uid, whInfo, displayName)
         }
 
         _activeWarehouseInfo.value = whInfo
-        cacheActiveWarehouse(uid, targetWhId)
+        val isVerifiedByServer = (whRes.isFromServer || createdOnServer) &&
+            (userRes.isFromServer || targetWhId != defaultWhId || !cachedLocalWhId.isNullOrBlank())
+        resolvedFromServer = isVerifiedByServer
+        cacheActiveWarehouse(uid, targetWhId, persist = isVerifiedByServer)
 
-        // Ensure /users/{uid}.activeWarehouseId is aligned
-        if (userSnap != null && userSnap.exists() && userSnap.getString("activeWarehouseId") != targetWhId) {
-            try {
-                withTimeoutOrNull(5000) {
-                    userDoc(uid).update(
-                        mapOf(
-                            "activeWarehouseId" to targetWhId,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    ).await()
+        // Only write /users/{uid}.activeWarehouseId if userDoc had none on server OR shared warehouse was confirmed removed
+        if (userRes.isFromServer && userSnap != null && userSnap.exists()) {
+            val currentServerWh = userSnap.getString("activeWarehouseId")?.takeIf { it.isNotBlank() }
+            if (currentServerWh == null || fallbackFromRemovedSharedWh) {
+                try {
+                    withTimeoutOrNull(5000) {
+                        userDoc(uid).update(
+                            mapOf(
+                                "activeWarehouseId" to targetWhId,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        ).await()
+                    }
+                } catch (e: Exception) {
+                    Log.w("FirebaseSync", "Could not update activeWarehouseId on user doc: ${e.message}")
                 }
-            } catch (e: Exception) {
-                Log.w("FirebaseSync", "Could not update activeWarehouseId on user doc: ${e.message}")
             }
         }
 
@@ -425,42 +543,73 @@ class FirebaseSyncManager(
         if (syncPrefs?.getBoolean("legacy_migrated_$uid", false) == true) return
         try {
             val legacyRoot = userDoc(uid)
-            val prodSnap = withTimeoutOrNull(5000) { legacyRoot.collection("products").get(Source.SERVER).await() }
-            val varSnap = withTimeoutOrNull(5000) { legacyRoot.collection("variants").get(Source.SERVER).await() }
-            val moveSnap = withTimeoutOrNull(5000) { legacyRoot.collection("movements").get(Source.SERVER).await() }
-            val destSnap = withTimeoutOrNull(5000) { legacyRoot.collection("destinations").get(Source.SERVER).await() }
+            val prodSnap = withTimeoutOrNull(6000) { legacyRoot.collection("products").get(Source.SERVER).await() }
+            val varSnap = withTimeoutOrNull(6000) { legacyRoot.collection("variants").get(Source.SERVER).await() }
+            val moveSnap = withTimeoutOrNull(6000) { legacyRoot.collection("movements").get(Source.SERVER).await() }
+            val destSnap = withTimeoutOrNull(6000) { legacyRoot.collection("destinations").get(Source.SERVER).await() }
+
+            if (prodSnap == null || varSnap == null || moveSnap == null || destSnap == null) {
+                // Retry next time instead of marking migrated prematurely
+                return
+            }
+
+            // Never overwrite existing warehouse records with legacy /users/{uid} records
+            val existingWhProdIds = withTimeoutOrNull(5000) {
+                productsCol(warehouseId).get(Source.SERVER).await().documents.mapNotNull {
+                    it.getLong("localId") ?: it.id.toLongOrNull()
+                }.toSet()
+            } ?: return
+            val existingWhVarIds = withTimeoutOrNull(5000) {
+                variantsCol(warehouseId).get(Source.SERVER).await().documents.mapNotNull {
+                    it.getLong("localId") ?: it.id.toLongOrNull()
+                }.toSet()
+            } ?: return
+            val existingWhMoveIds = withTimeoutOrNull(5000) {
+                movementsCol(warehouseId).get(Source.SERVER).await().documents.mapNotNull {
+                    it.getLong("localId") ?: it.id.toLongOrNull()
+                }.toSet()
+            } ?: return
+            val existingWhDestIds = withTimeoutOrNull(5000) {
+                destinationsCol(warehouseId).get(Source.SERVER).await().documents.mapNotNull {
+                    it.getLong("localId") ?: it.id.toLongOrNull()
+                }.toSet()
+            } ?: return
 
             var migratedCount = 0
-            prodSnap?.documents?.mapNotNull { parseProductDoc(it) }?.let { list ->
-                if (list.isNotEmpty()) {
-                    mergeRemoteProducts(list, isAuthoritativeServerSnapshot = false)
-                    list.forEach { if (it.entity.active) syncStore.markPendingPush(SyncEntityType.PRODUCT, it.entity.id) }
-                    migratedCount += list.size
-                }
+            val legacyProds = prodSnap.documents.mapNotNull { parseProductDoc(it) }
+                .filter { it.entity.id !in existingWhProdIds }
+            if (legacyProds.isNotEmpty()) {
+                mergeRemoteProducts(legacyProds, isAuthoritativeServerSnapshot = false)
+                legacyProds.forEach { if (it.entity.active) syncStore.markPendingPush(SyncEntityType.PRODUCT, it.entity.id) }
+                migratedCount += legacyProds.size
             }
-            varSnap?.documents?.mapNotNull { parseVariantDoc(it) }?.let { list ->
-                if (list.isNotEmpty()) {
-                    mergeRemoteVariants(list, isAuthoritativeServerSnapshot = false)
-                    list.forEach { if (it.entity.active) syncStore.markPendingPush(SyncEntityType.VARIANT, it.entity.id) }
-                    migratedCount += list.size
-                }
+
+            val legacyVars = varSnap.documents.mapNotNull { parseVariantDoc(it) }
+                .filter { it.entity.id !in existingWhVarIds }
+            if (legacyVars.isNotEmpty()) {
+                mergeRemoteVariants(legacyVars, isAuthoritativeServerSnapshot = false)
+                legacyVars.forEach { if (it.entity.active) syncStore.markPendingPush(SyncEntityType.VARIANT, it.entity.id) }
+                migratedCount += legacyVars.size
             }
-            moveSnap?.documents?.mapNotNull { parseMovementDoc(it) }?.let { list ->
-                if (list.isNotEmpty()) {
-                    mergeRemoteMovements(list, isAuthoritativeServerSnapshot = false)
-                    list.forEach { if (!it.entity.isDeleted) syncStore.markPendingPush(SyncEntityType.MOVEMENT, it.entity.id) }
-                    migratedCount += list.size
-                }
+
+            val legacyMoves = moveSnap.documents.mapNotNull { parseMovementDoc(it) }
+                .filter { it.entity.id !in existingWhMoveIds }
+            if (legacyMoves.isNotEmpty()) {
+                mergeRemoteMovements(legacyMoves, isAuthoritativeServerSnapshot = false)
+                legacyMoves.forEach { if (!it.entity.isDeleted) syncStore.markPendingPush(SyncEntityType.MOVEMENT, it.entity.id) }
+                migratedCount += legacyMoves.size
             }
-            destSnap?.documents?.mapNotNull { parseDestinationDoc(it) }?.let { list ->
-                if (list.isNotEmpty()) {
-                    mergeRemoteDestinations(list, isAuthoritativeServerSnapshot = false)
-                    list.forEach { syncStore.markPendingPush(SyncEntityType.DESTINATION, it.entity.id) }
-                    migratedCount += list.size
-                }
+
+            val legacyDests = destSnap.documents.mapNotNull { parseDestinationDoc(it) }
+                .filter { it.entity.id !in existingWhDestIds }
+            if (legacyDests.isNotEmpty()) {
+                mergeRemoteDestinations(legacyDests, isAuthoritativeServerSnapshot = false)
+                legacyDests.forEach { syncStore.markPendingPush(SyncEntityType.DESTINATION, it.entity.id) }
+                migratedCount += legacyDests.size
             }
+
             if (migratedCount > 0) {
-                Log.i("FirebaseSync", "Migrated $migratedCount legacy records to shared warehouse $warehouseId")
+                Log.i("FirebaseSync", "Migrated $migratedCount missing legacy records to shared warehouse $warehouseId")
             }
             syncPrefs?.edit()?.putBoolean("legacy_migrated_$uid", true)?.apply()
         } catch (e: CancellationException) {
@@ -561,6 +710,7 @@ class FirebaseSyncManager(
             }
 
             cacheActiveWarehouse(uid, targetWhId)
+            resolvedFromServer = true
             syncStore.clearAll()
 
             if (mergeLocalData) {
@@ -580,7 +730,7 @@ class FirebaseSyncManager(
             )
             _activeWarehouseInfo.value = info
 
-            startRealtimeListeners()
+            startRealtimeListenersSuspended(uid)
             fullBidirectionalSync()
             Result.success(info)
         } catch (e: CancellationException) {
@@ -627,6 +777,7 @@ class FirebaseSyncManager(
             }
 
             resolvedWarehouseId = null
+            resolvedFromServer = false
             cacheActiveWarehouse(uid, personalWhId)
             syncStore.clearAll()
             val whId = ensureActiveWarehouseInitialized(uid, displayName)
@@ -637,7 +788,7 @@ class FirebaseSyncManager(
                 joinCode = "",
                 memberUids = listOf(uid)
             )
-            startRealtimeListeners()
+            startRealtimeListenersSuspended(uid)
             fullBidirectionalSync()
             Result.success(info)
         } catch (e: CancellationException) {
@@ -677,10 +828,10 @@ class FirebaseSyncManager(
         if (targetMemberUids.isEmpty() || isClearingInProgress) return
         memberBackfillMutex.withLock {
             val collections = listOf(
-                productsQuery(warehouseId, uid),
-                variantsQuery(warehouseId, uid),
-                movementsQuery(warehouseId, uid),
-                destinationsQuery(warehouseId, uid)
+                productsCol(warehouseId),
+                variantsCol(warehouseId),
+                movementsCol(warehouseId),
+                destinationsCol(warehouseId)
             )
             val snapshots = mutableListOf<List<DocumentSnapshot>>()
             for (query in collections) {
@@ -786,7 +937,7 @@ class FirebaseSyncManager(
             val whId = ensureActiveWarehouseInitialized(uid)
             val path = "warehouses/$whId/products"
             try {
-                productsQuery(whId, uid).limit(1).get(Source.SERVER).await()
+                productsCol(whId).limit(1).get(Source.SERVER).await()
                 _syncError.value = null
                 _syncDiagnostic.value = CloudSyncDiagnostic.Connected
                 CloudSyncDiagnostic.Connected
@@ -831,6 +982,35 @@ class FirebaseSyncManager(
         }
     }
 
+    private suspend fun switchToRemoteActiveWarehouse(uid: String, remoteWhId: String) {
+        val whRes = getDocWithOrigin(warehouseDoc(remoteWhId))
+        val remoteInfo = whRes.snapshot?.let { parseWarehouseInfo(it) }
+        if (!whRes.isFromServer || remoteInfo == null || (uid !in remoteInfo.memberUids && remoteInfo.ownerId != uid)) {
+            return
+        }
+        syncMutex.withLock {
+            if (isClearingInProgress || currentUidOrNull() != uid) return@withLock
+            if (resolvedWarehouseId == remoteWhId && listeningWarehouseId == remoteWhId) return@withLock
+            isClearingInProgress = true
+            try {
+                stopListeners()
+                database.stockMovementDao().clearAllMovements()
+                database.productVariantDao().clearAllVariants()
+                database.productDao().clearAllProducts()
+                database.destinationDao().clearAllDestinations()
+                resolvedWarehouseId = null
+                resolvedFromServer = false
+                _activeWarehouseInfo.value = remoteInfo
+                cacheActiveWarehouse(uid, remoteWhId)
+                syncStore.clearAll()
+            } finally {
+                isClearingInProgress = false
+            }
+        }
+        startRealtimeListenersSuspended(uid)
+        fullBidirectionalSync()
+    }
+
     private suspend fun startRealtimeListenersSuspended(uid: String) {
         listenerInitMutex.withLock {
             try {
@@ -848,23 +1028,44 @@ class FirebaseSyncManager(
 
                 stopListeners()
 
+                // Set listening state and generation token BEFORE attaching listeners so initial snapshots are never dropped
+                val generation = synchronized(listenerLock) {
+                    val gen = ++listenerGeneration
+                    listeningUid = uid
+                    listeningWarehouseId = whId
+                    gen
+                }
+
                 // Listen to user's own profile so switching warehouse on one phone updates all devices on same Google account
                 val profileReg = userDoc(uid).addSnapshotListener { snap, _ ->
-                    if (isClearingInProgress || currentUidOrNull() != uid || snap == null || !snap.exists()) return@addSnapshotListener
+                    if (isClearingInProgress ||
+                        currentUidOrNull() != uid ||
+                        listenerGeneration != generation ||
+                        snap == null ||
+                        !snap.exists() ||
+                        snap.metadata.isFromCache
+                    ) {
+                        return@addSnapshotListener
+                    }
                     val remoteWh = snap.getString("activeWarehouseId")?.takeIf { it.isNotBlank() }
                     if (remoteWh != null && remoteWh != listeningWarehouseId) {
                         scope.launch {
-                            resolvedWarehouseId = null
-                            cacheActiveWarehouse(uid, remoteWh)
-                            startRealtimeListenersSuspended(uid)
-                            fullBidirectionalSync()
+                            switchToRemoteActiveWarehouse(uid, remoteWh)
                         }
                     }
                 }
 
                 // Listen to active warehouse metadata so member joins immediately propagate `memberUids` to existing docs
                 val whReg = warehouseDoc(whId).addSnapshotListener { snap, _ ->
-                    if (isClearingInProgress || currentUidOrNull() != uid || snap == null || !snap.exists()) return@addSnapshotListener
+                    if (isClearingInProgress ||
+                        currentUidOrNull() != uid ||
+                        listenerGeneration != generation ||
+                        listeningWarehouseId != whId ||
+                        snap == null ||
+                        !snap.exists()
+                    ) {
+                        return@addSnapshotListener
+                    }
                     val parsed = parseWarehouseInfo(snap) ?: return@addSnapshotListener
                     val previousMembers = _activeWarehouseInfo.value?.memberUids.orEmpty()
                     _activeWarehouseInfo.value = parsed
@@ -875,9 +1076,15 @@ class FirebaseSyncManager(
                     }
                 }
 
-                val prodListener = productsQuery(whId, uid)
+                val prodListener = productsCol(whId)
                     .addSnapshotListener { snapshot, error ->
-                        if (isClearingInProgress || currentUidOrNull() != uid || listeningWarehouseId != whId) return@addSnapshotListener
+                        if (isClearingInProgress ||
+                            currentUidOrNull() != uid ||
+                            listenerGeneration != generation ||
+                            listeningWarehouseId != whId
+                        ) {
+                            return@addSnapshotListener
+                        }
                         if (error != null) {
                             handleCollectionListenerError("products", whId, uid, error)
                             return@addSnapshotListener
@@ -893,7 +1100,11 @@ class FirebaseSyncManager(
                             val isAuthoritative = !isFromCache && !hasPending
                             scope.launch {
                                 syncMutex.withLock {
-                                    if (!isClearingInProgress && currentUidOrNull() == uid && listeningWarehouseId == whId) {
+                                    if (!isClearingInProgress &&
+                                        currentUidOrNull() == uid &&
+                                        listenerGeneration == generation &&
+                                        listeningWarehouseId == whId
+                                    ) {
                                         mergeRemoteProducts(records, isAuthoritative)
                                         _lastSyncTimestamp.value = System.currentTimeMillis()
                                     }
@@ -902,9 +1113,15 @@ class FirebaseSyncManager(
                         }
                     }
 
-                val variantListener = variantsQuery(whId, uid)
+                val variantListener = variantsCol(whId)
                     .addSnapshotListener { snapshot, error ->
-                        if (isClearingInProgress || currentUidOrNull() != uid || listeningWarehouseId != whId) return@addSnapshotListener
+                        if (isClearingInProgress ||
+                            currentUidOrNull() != uid ||
+                            listenerGeneration != generation ||
+                            listeningWarehouseId != whId
+                        ) {
+                            return@addSnapshotListener
+                        }
                         if (error != null) {
                             handleCollectionListenerError("variants", whId, uid, error)
                             return@addSnapshotListener
@@ -920,7 +1137,11 @@ class FirebaseSyncManager(
                             val isAuthoritative = !isFromCache && !hasPending
                             scope.launch {
                                 syncMutex.withLock {
-                                    if (!isClearingInProgress && currentUidOrNull() == uid && listeningWarehouseId == whId) {
+                                    if (!isClearingInProgress &&
+                                        currentUidOrNull() == uid &&
+                                        listenerGeneration == generation &&
+                                        listeningWarehouseId == whId
+                                    ) {
                                         mergeRemoteVariants(records, isAuthoritative)
                                         _lastSyncTimestamp.value = System.currentTimeMillis()
                                     }
@@ -929,9 +1150,15 @@ class FirebaseSyncManager(
                         }
                     }
 
-                val moveListener = movementsQuery(whId, uid)
+                val moveListener = movementsCol(whId)
                     .addSnapshotListener { snapshot, error ->
-                        if (isClearingInProgress || currentUidOrNull() != uid || listeningWarehouseId != whId) return@addSnapshotListener
+                        if (isClearingInProgress ||
+                            currentUidOrNull() != uid ||
+                            listenerGeneration != generation ||
+                            listeningWarehouseId != whId
+                        ) {
+                            return@addSnapshotListener
+                        }
                         if (error != null) {
                             handleCollectionListenerError("movements", whId, uid, error)
                             return@addSnapshotListener
@@ -947,7 +1174,11 @@ class FirebaseSyncManager(
                             val isAuthoritative = !isFromCache && !hasPending
                             scope.launch {
                                 syncMutex.withLock {
-                                    if (!isClearingInProgress && currentUidOrNull() == uid && listeningWarehouseId == whId) {
+                                    if (!isClearingInProgress &&
+                                        currentUidOrNull() == uid &&
+                                        listenerGeneration == generation &&
+                                        listeningWarehouseId == whId
+                                    ) {
                                         mergeRemoteMovements(records, isAuthoritative)
                                         _lastSyncTimestamp.value = System.currentTimeMillis()
                                     }
@@ -956,9 +1187,15 @@ class FirebaseSyncManager(
                         }
                     }
 
-                val destListener = destinationsQuery(whId, uid)
+                val destListener = destinationsCol(whId)
                     .addSnapshotListener { snapshot, error ->
-                        if (isClearingInProgress || currentUidOrNull() != uid || listeningWarehouseId != whId) return@addSnapshotListener
+                        if (isClearingInProgress ||
+                            currentUidOrNull() != uid ||
+                            listenerGeneration != generation ||
+                            listeningWarehouseId != whId
+                        ) {
+                            return@addSnapshotListener
+                        }
                         if (error != null) {
                             handleCollectionListenerError("destinations", whId, uid, error)
                             return@addSnapshotListener
@@ -974,7 +1211,11 @@ class FirebaseSyncManager(
                             val isAuthoritative = !isFromCache && !hasPending
                             scope.launch {
                                 syncMutex.withLock {
-                                    if (!isClearingInProgress && currentUidOrNull() == uid && listeningWarehouseId == whId) {
+                                    if (!isClearingInProgress &&
+                                        currentUidOrNull() == uid &&
+                                        listenerGeneration == generation &&
+                                        listeningWarehouseId == whId
+                                    ) {
                                         mergeRemoteDestinations(records, isAuthoritative)
                                         _lastSyncTimestamp.value = System.currentTimeMillis()
                                     }
@@ -983,15 +1224,27 @@ class FirebaseSyncManager(
                         }
                     }
 
+                var superseded = false
                 synchronized(listenerLock) {
-                    userProfileListener = profileReg
-                    warehouseDocListener = whReg
-                    collectionListeners.add(prodListener)
-                    collectionListeners.add(variantListener)
-                    collectionListeners.add(moveListener)
-                    collectionListeners.add(destListener)
-                    listeningUid = uid
-                    listeningWarehouseId = whId
+                    if (listenerGeneration != generation) {
+                        superseded = true
+                    } else {
+                        userProfileListener = profileReg
+                        warehouseDocListener = whReg
+                        collectionListeners.add(prodListener)
+                        collectionListeners.add(variantListener)
+                        collectionListeners.add(moveListener)
+                        collectionListeners.add(destListener)
+                    }
+                }
+                if (superseded) {
+                    profileReg.remove()
+                    whReg.remove()
+                    prodListener.remove()
+                    variantListener.remove()
+                    moveListener.remove()
+                    destListener.remove()
+                    return
                 }
 
                 _activeListenersMap.value = mapOf(
@@ -1010,6 +1263,7 @@ class FirebaseSyncManager(
 
     fun stopListeners() {
         synchronized(listenerLock) {
+            listenerGeneration++
             userProfileListener?.remove()
             userProfileListener = null
             warehouseDocListener?.remove()
@@ -1386,7 +1640,7 @@ class FirebaseSyncManager(
         try {
             log("2. فحص صلاحية القراءة (Read Permission Test: $readPath)...")
             val snapshot = withTimeoutOrNull(8000) {
-                productsQuery(whId, authUid).limit(5).get(Source.SERVER).await()
+                productsCol(whId).limit(5).get(Source.SERVER).await()
             }
             if (snapshot != null) {
                 readSuccess = true
@@ -1534,21 +1788,12 @@ class FirebaseSyncManager(
         }
 
         val (prodDocs, varDocs, moveDocs, destDocs) = coroutineScope {
-            val p = async { productsQuery(whId, uid).get(Source.SERVER).await() }
-            val v = async { variantsQuery(whId, uid).get(Source.SERVER).await() }
-            val m = async { movementsQuery(whId, uid).get(Source.SERVER).await() }
-            val d = async { destinationsQuery(whId, uid).get(Source.SERVER).await() }
+            val p = async { productsCol(whId).get(Source.SERVER).await() }
+            val v = async { variantsCol(whId).get(Source.SERVER).await() }
+            val m = async { movementsCol(whId).get(Source.SERVER).await() }
+            val d = async { destinationsCol(whId).get(Source.SERVER).await() }
             listOf(p.await(), v.await(), m.await(), d.await())
         }.let { Quad(it[0], it[1], it[2], it[3]) }
-
-        if (latestWhInfo != null && uid in latestWhInfo.memberUids && latestWhInfo.memberUids.size > 1) {
-            memberBackfillMutex.withLock {
-                backfillMissingMemberUidsFromDocs(
-                    prodDocs.documents + varDocs.documents + moveDocs.documents + destDocs.documents,
-                    latestWhInfo.memberUids
-                )
-            }
-        }
 
         val prodRecords = prodDocs.documents.mapNotNull { parseProductDoc(it) }
         mergeRemoteProducts(prodRecords, isAuthoritativeServerSnapshot = !prodDocs.metadata.isFromCache && !prodDocs.metadata.hasPendingWrites())
@@ -1561,6 +1806,16 @@ class FirebaseSyncManager(
 
         val destRecords = destDocs.documents.mapNotNull { parseDestinationDoc(it) }
         mergeRemoteDestinations(destRecords, isAuthoritativeServerSnapshot = !destDocs.metadata.isFromCache && !destDocs.metadata.hasPendingWrites())
+
+        if (latestWhInfo != null && uid in latestWhInfo.memberUids && latestWhInfo.memberUids.size > 1) {
+            val allDocs = prodDocs.documents + varDocs.documents + moveDocs.documents + destDocs.documents
+            val memberList = latestWhInfo.memberUids
+            scope.launch {
+                memberBackfillMutex.withLock {
+                    backfillMissingMemberUidsFromDocs(allDocs, memberList)
+                }
+            }
+        }
 
         _lastSyncTimestamp.value = System.currentTimeMillis()
         _syncDiagnostic.value = CloudSyncDiagnostic.Connected
@@ -1634,7 +1889,7 @@ class FirebaseSyncManager(
             val memberUids = currentMemberUids(uid)
             val docRef = productsCol(whId).document(product.id.toString())
             docPath = docRef.path
-            val updatedAtMillis = product.updatedAt.coerceAtLeast(System.currentTimeMillis())
+            val updatedAtMillis = if (product.updatedAt > 0L) product.updatedAt else System.currentTimeMillis()
 
             val mutableFields = mapOf<String, Any>(
                 "nameArabic" to normalizeNonEmpty(product.nameArabic, "مصحف شريف", 200),
@@ -1774,7 +2029,7 @@ class FirebaseSyncManager(
             val memberUids = currentMemberUids(uid)
             val docRef = movementsCol(whId).document(movement.id.toString())
             docPath = docRef.path
-            val updatedAtMillis = movement.updatedAt.coerceAtLeast(System.currentTimeMillis())
+            val updatedAtMillis = if (movement.updatedAt > 0L) movement.updatedAt else System.currentTimeMillis()
             val safeMovementType = if (movement.movementType in setOf("STOCK_IN", "STOCK_OUT", "ADJUSTMENT", "OPENING_BALANCE")) {
                 movement.movementType
             } else {
@@ -1925,21 +2180,31 @@ class FirebaseSyncManager(
             val docRef = userDoc(uid)
             docPath = docRef.path
             val safeName = normalizeNonEmpty(profile.fullName, "المكلف بالمستودع", 120)
-            val mutableFields = mapOf(
-                "fullName" to safeName,
-                "jobTitle" to profile.role.trim().take(120),
-                "email" to profile.email.trim().take(160),
-                "phone" to profile.phone.trim().take(40),
-                "activeWarehouseId" to whId,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            val snap = getDocServerOrDefault(docRef)
+            val snapRes = getDocWithOrigin(docRef)
+            val snap = snapRes.snapshot
             if (snap != null && snap.exists()) {
-                docRef.update(mutableFields).await()
-            } else {
-                val createPayload = mutableFields + mapOf(
+                val updateFields = mutableMapOf<String, Any>(
+                    "fullName" to safeName,
+                    "jobTitle" to profile.role.trim().take(120),
+                    "email" to profile.email.trim().take(160),
+                    "phone" to profile.phone.trim().take(40),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                // NEVER overwrite an existing activeWarehouseId on /users/{uid} during profile sync!
+                if (snap.getString("activeWarehouseId").isNullOrBlank()) {
+                    updateFields["activeWarehouseId"] = whId
+                }
+                docRef.update(updateFields).await()
+            } else if (snapRes.isFromServer) {
+                val createPayload = mapOf(
                     "userId" to uid,
-                    "createdAt" to FieldValue.serverTimestamp()
+                    "fullName" to safeName,
+                    "jobTitle" to profile.role.trim().take(120),
+                    "email" to profile.email.trim().take(160),
+                    "phone" to profile.phone.trim().take(40),
+                    "activeWarehouseId" to whId,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
                 )
                 docRef.set(createPayload).await()
             }
@@ -1966,7 +2231,7 @@ class FirebaseSyncManager(
         }
     }
 
-    private suspend fun pushPendingLocalChanges() {
+    private suspend fun pushPendingLocalChanges(allowUntracked: Boolean = true) {
         if (isClearingInProgress || currentUidOrNull() == null) return
 
         for (id in syncStore.getPendingDeleteIds(SyncEntityType.MOVEMENT)) {
@@ -1986,7 +2251,7 @@ class FirebaseSyncManager(
         for (p in products) {
             if (isClearingInProgress) return
             if (!syncStore.isPendingDelete(SyncEntityType.PRODUCT, p.id) &&
-                (syncStore.isPendingPush(SyncEntityType.PRODUCT, p.id) || !syncStore.isKnownCloud(SyncEntityType.PRODUCT, p.id))
+                (syncStore.isPendingPush(SyncEntityType.PRODUCT, p.id) || (allowUntracked && !syncStore.isKnownCloud(SyncEntityType.PRODUCT, p.id)))
             ) {
                 if (p.active) pushProduct(p)
             }
@@ -1996,7 +2261,7 @@ class FirebaseSyncManager(
         for (v in variants) {
             if (isClearingInProgress) return
             if (!syncStore.isPendingDelete(SyncEntityType.VARIANT, v.id) &&
-                (syncStore.isPendingPush(SyncEntityType.VARIANT, v.id) || !syncStore.isKnownCloud(SyncEntityType.VARIANT, v.id))
+                (syncStore.isPendingPush(SyncEntityType.VARIANT, v.id) || (allowUntracked && !syncStore.isKnownCloud(SyncEntityType.VARIANT, v.id)))
             ) {
                 if (v.active) pushVariant(v)
             }
@@ -2006,7 +2271,7 @@ class FirebaseSyncManager(
         for (m in movements) {
             if (isClearingInProgress) return
             if (!syncStore.isPendingDelete(SyncEntityType.MOVEMENT, m.id) &&
-                (syncStore.isPendingPush(SyncEntityType.MOVEMENT, m.id) || !syncStore.isKnownCloud(SyncEntityType.MOVEMENT, m.id))
+                (syncStore.isPendingPush(SyncEntityType.MOVEMENT, m.id) || (allowUntracked && !syncStore.isKnownCloud(SyncEntityType.MOVEMENT, m.id)))
             ) {
                 if (!m.isDeleted || syncStore.isPendingPush(SyncEntityType.MOVEMENT, m.id)) {
                     pushMovement(m)
@@ -2018,7 +2283,7 @@ class FirebaseSyncManager(
         for (d in destinations) {
             if (isClearingInProgress) return
             if (!syncStore.isPendingDelete(SyncEntityType.DESTINATION, d.id) &&
-                (syncStore.isPendingPush(SyncEntityType.DESTINATION, d.id) || !syncStore.isKnownCloud(SyncEntityType.DESTINATION, d.id))
+                (syncStore.isPendingPush(SyncEntityType.DESTINATION, d.id) || (allowUntracked && !syncStore.isKnownCloud(SyncEntityType.DESTINATION, d.id)))
             ) {
                 pushDestination(d)
             }
@@ -2047,10 +2312,10 @@ class FirebaseSyncManager(
             val uid = requireUserId()
             val whId = ensureActiveWarehouseInitialized(uid)
             val queries = listOf(
-                "products" to productsQuery(whId, uid),
-                "variants" to variantsQuery(whId, uid),
-                "movements" to movementsQuery(whId, uid),
-                "destinations" to destinationsQuery(whId, uid),
+                "products" to productsCol(whId),
+                "variants" to variantsCol(whId),
+                "movements" to movementsCol(whId),
+                "destinations" to destinationsCol(whId),
                 "health_probes" to healthProbesCol(whId).whereEqualTo("userId", uid)
             )
             for ((col, query) in queries) {
@@ -2296,10 +2561,11 @@ class FirebaseSyncManager(
             syncMutex.withLock {
                 if (isClearingInProgress || currentUidOrNull() == null) return@withLock false
                 ensureActiveWarehouseInitialized(uid)
-                pushPendingLocalChanges()
-                withTimeoutOrNull(15_000) {
+                val pullSucceeded = withTimeoutOrNull(25_000) {
                     pullAllFromCloudLocked()
                 } ?: false
+                pushPendingLocalChanges(allowUntracked = pullSucceeded)
+                pullSucceeded
             }
         } catch (e: CancellationException) {
             throw e

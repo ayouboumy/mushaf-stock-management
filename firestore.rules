@@ -265,7 +265,8 @@ service cloud.firestore {
       }
 
       match /products/{productId} {
-        allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+        allow list: if isSignedIn() && isValidId(warehouseId) &&
+                       (isWarehouseMember(warehouseId) || request.auth.uid in existing().memberUids);
         allow get: if isSignedIn() &&
                       isValidId(warehouseId) &&
                       isValidId(productId) &&
@@ -294,7 +295,6 @@ service cloud.firestore {
                          isValidId(warehouseId) &&
                          isValidId(productId) &&
                          isWarehouseMember(warehouseId) &&
-                         request.auth.uid in existing().memberUids &&
                          request.auth.uid in incoming().memberUids &&
                          isValidProduct(incoming(), true) &&
                          incoming().userId == existing().userId &&
@@ -312,12 +312,12 @@ service cloud.firestore {
         allow delete: if isSignedIn() &&
                          isValidId(warehouseId) &&
                          isValidId(productId) &&
-                         isWarehouseMember(warehouseId) &&
-                         request.auth.uid in existing().memberUids;
+                         isWarehouseMember(warehouseId);
       }
 
       match /variants/{variantId} {
-        allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+        allow list: if isSignedIn() && isValidId(warehouseId) &&
+                       (isWarehouseMember(warehouseId) || request.auth.uid in existing().memberUids);
         allow get: if isSignedIn() &&
                       isValidId(warehouseId) &&
                       isValidId(variantId) &&
@@ -345,7 +345,6 @@ service cloud.firestore {
                          isValidId(warehouseId) &&
                          isValidId(variantId) &&
                          isWarehouseMember(warehouseId) &&
-                         request.auth.uid in existing().memberUids &&
                          request.auth.uid in incoming().memberUids &&
                          isValidVariant(incoming(), true) &&
                          incoming().userId == existing().userId &&
@@ -364,12 +363,12 @@ service cloud.firestore {
         allow delete: if isSignedIn() &&
                          isValidId(warehouseId) &&
                          isValidId(variantId) &&
-                         isWarehouseMember(warehouseId) &&
-                         request.auth.uid in existing().memberUids;
+                         isWarehouseMember(warehouseId);
       }
 
       match /movements/{movementId} {
-        allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+        allow list: if isSignedIn() && isValidId(warehouseId) &&
+                       (isWarehouseMember(warehouseId) || request.auth.uid in existing().memberUids);
         allow get: if isSignedIn() &&
                       isValidId(warehouseId) &&
                       isValidId(movementId) &&
@@ -401,7 +400,6 @@ service cloud.firestore {
                          isValidId(warehouseId) &&
                          isValidId(movementId) &&
                          isWarehouseMember(warehouseId) &&
-                         request.auth.uid in existing().memberUids &&
                          request.auth.uid in incoming().memberUids &&
                          isValidMovement(incoming(), true) &&
                          incoming().userId == existing().userId &&
@@ -427,12 +425,12 @@ service cloud.firestore {
         allow delete: if isSignedIn() &&
                          isValidId(warehouseId) &&
                          isValidId(movementId) &&
-                         isWarehouseMember(warehouseId) &&
-                         request.auth.uid in existing().memberUids;
+                         isWarehouseMember(warehouseId);
       }
 
       match /destinations/{destinationId} {
-        allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+        allow list: if isSignedIn() && isValidId(warehouseId) &&
+                       (isWarehouseMember(warehouseId) || request.auth.uid in existing().memberUids);
         allow get: if isSignedIn() &&
                       isValidId(warehouseId) &&
                       isValidId(destinationId) &&
@@ -459,7 +457,6 @@ service cloud.firestore {
                          isValidId(warehouseId) &&
                          isValidId(destinationId) &&
                          isWarehouseMember(warehouseId) &&
-                         request.auth.uid in existing().memberUids &&
                          request.auth.uid in incoming().memberUids &&
                          isValidDestination(incoming(), true) &&
                          incoming().userId == existing().userId &&
@@ -476,8 +473,7 @@ service cloud.firestore {
         allow delete: if isSignedIn() &&
                          isValidId(warehouseId) &&
                          isValidId(destinationId) &&
-                         isWarehouseMember(warehouseId) &&
-                         request.auth.uid in existing().memberUids;
+                         isWarehouseMember(warehouseId);
       }
 
       match /health_probes/{probeId} {

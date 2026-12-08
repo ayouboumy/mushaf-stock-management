@@ -179,6 +179,63 @@ class FirebaseSyncProtectionTest {
     }
 
     @Test
+    fun `newer remote product overrides stale local pending edit and clears pending state`() = runBlocking {
+        val id = 5002L
+        database.productDao().insertProduct(
+            ProductEntity(id = id, nameArabic = "نسخة محلية قديمة", initialStock = 0, updatedAt = 1000L)
+        )
+        syncManager.markLocalPendingPush(SyncEntityType.PRODUCT, id)
+
+        val newerRemote = RemoteProductRecord(
+            entity = ProductEntity(id = id, nameArabic = "نسخة سحابية محدثة", initialStock = 750, updatedAt = 9000L),
+            updatedAt = 9000L
+        )
+        syncManager.mergeRemoteProducts(listOf(newerRemote), isAuthoritativeServerSnapshot = true)
+
+        val merged = database.productDao().getProductById(id)
+        assertNotNull(merged)
+        assertEquals("نسخة سحابية محدثة", merged?.nameArabic)
+        assertEquals(750, merged?.initialStock)
+        assertFalse(syncManager.syncStore.isPendingPush(SyncEntityType.PRODUCT, id))
+        assertTrue(syncManager.syncStore.isKnownCloud(SyncEntityType.PRODUCT, id))
+    }
+
+    @Test
+    fun `SyncStateStore migrates legacy default scope keys into warehouse scope once`() {
+        val storePrefs = context.getSharedPreferences("mushaf_sync_state", Context.MODE_PRIVATE)
+        storePrefs.edit().clear().commit()
+
+        val store = com.example.data.sync.SyncStateStore(context)
+        store.markKnownCloud(SyncEntityType.PRODUCT, 101L)
+        store.markPendingPush(SyncEntityType.MOVEMENT, 202L)
+        store.markPendingDelete(SyncEntityType.DESTINATION, 303L)
+
+        store.setScope("uid_abc_wh_shared_1")
+
+        assertTrue(store.isKnownCloud(SyncEntityType.PRODUCT, 101L))
+        assertTrue(store.isPendingPush(SyncEntityType.MOVEMENT, 202L))
+        assertTrue(store.isPendingDelete(SyncEntityType.DESTINATION, 303L))
+
+        // Cleanup shared prefs used by test
+        storePrefs.edit().clear().commit()
+    }
+
+    @Test
+    fun `resetLocalStateForAccountSwitch clears local Room and sync metadata`() = runBlocking {
+        val prodId = seedLocalSampleData()
+        syncManager.syncStore.markKnownCloud(SyncEntityType.PRODUCT, prodId)
+
+        syncManager.resetLocalStateForAccountSwitch()
+
+        assertEquals(0, database.productDao().getAllProductsList().size)
+        assertEquals(0, database.productVariantDao().getAllVariantsList().size)
+        assertEquals(0, database.stockMovementDao().getAllMovementsList().size)
+        assertEquals(0, database.destinationDao().getAllDestinationsList().size)
+        assertFalse(syncManager.syncStore.isKnownCloud(SyncEntityType.PRODUCT, prodId))
+        assertNull(syncManager.activeWarehouseInfo.value)
+    }
+
+    @Test
     fun `UniqueIdGenerator produces unique positive 53-bit safe monotonic IDs`() {
         val ids = (1..100).map { UniqueIdGenerator.nextId() }
         assertEquals(100, ids.toSet().size)

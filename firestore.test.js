@@ -369,3 +369,80 @@ test("Shared Warehouse Products, Variants, Movements & Destinations: multi-devic
   await assertSucceeds(whRef.collection("products").doc("99999").get());
   await assertFails(charlieDb.collection("warehouses").doc(WH_ID).collection("products").doc("99999").get());
 });
+
+test("Shared Warehouse: verified member can list and update pre-join docs missing memberUids; non-member remains denied", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const created = pastTimestamp(10000);
+
+  await createWarehouseAsAlice(aliceDb);
+
+  // Alice creates a product BEFORE Bob joins (only ALICE_UID in memberUids)
+  const whRef = aliceDb.collection("warehouses").doc(WH_ID);
+  await assertSucceeds(
+    whRef.collection("products").doc("1099").set({
+      localId: 1099,
+      userId: ALICE_UID,
+      memberUids: [ALICE_UID],
+      nameArabic: "مصحف قبل انضمام العضو",
+      category: "مصحف شريف",
+      formatType: "عادي",
+      unit: "نسخة",
+      packageQuantity: 10,
+      minimumStock: 20,
+      initialStock: 300,
+      active: true,
+      updatedAtMillis: Date.now() - 5000,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  // Bob joins while Alice is offline (so doc 1099 still has memberUids: [ALICE_UID])
+  const joinBatch = bobDb.batch();
+  joinBatch.set(bobDb.collection("warehouses").doc(WH_ID).collection("members").doc(BOB_UID), {
+    userId: BOB_UID,
+    warehouseId: WH_ID,
+    role: "MEMBER",
+    fullName: "عضو جديد",
+    joinCode: JOIN_CODE,
+    createdAt: created,
+    updatedAt: created,
+  });
+  joinBatch.update(bobDb.collection("warehouses").doc(WH_ID), {
+    memberUids: [ALICE_UID, BOB_UID],
+    updatedAt: pastTimestamp(1000),
+  });
+  await assertSucceeds(joinBatch.commit());
+
+  // Bob lists warehouse products directly without waiting for Alice's backfill
+  const bobSnap = await assertSucceeds(
+    bobDb.collection("warehouses").doc(WH_ID).collection("products").get()
+  );
+  if (bobSnap.size !== 1) {
+    throw new Error(`Expected Bob to see 1 pre-join product, got ${bobSnap.size}`);
+  }
+
+  // Bob can update doc 1099 (including adding himself to memberUids)
+  await assertSucceeds(
+    bobDb.collection("warehouses").doc(WH_ID).collection("products").doc("1099").update({
+      memberUids: [ALICE_UID, BOB_UID],
+      initialStock: 350,
+      updatedAtMillis: Date.now(),
+      updatedAt: pastTimestamp(500),
+    })
+  );
+
+  // Charlie (non-member) is still rejected
+  await assertFails(
+    charlieDb.collection("warehouses").doc(WH_ID).collection("products").get()
+  );
+  await assertFails(
+    charlieDb.collection("warehouses").doc(WH_ID).collection("products").doc("1099").update({
+      memberUids: [ALICE_UID, CHARLIE_UID],
+      updatedAt: pastTimestamp(500),
+    })
+  );
+});
+
